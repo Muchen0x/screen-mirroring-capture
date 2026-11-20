@@ -1261,6 +1261,11 @@ def _apply_window_icon(window: tk.Tk | tk.Toplevel) -> None:
     Tk does not inherit ``iconbitmap`` between windows -- ``-default`` is a
     no-op on Windows -- so every Toplevel has to set it itself, otherwise it
     keeps the stock feather icon in its title bar and taskbar entry.
+
+    On Windows, Tk's own ``iconbitmap`` only loads the 16 px small icon, which
+    Windows then stretches up to taskbar size (24-48 px) and looks blurry.
+    :func:`_set_win_icons` additionally feeds the 32/64 px entries through
+    ``WM_SETICON`` so both the title bar and the taskbar stay sharp.
     """
     icon = _app_icon_path()
     if icon is None:
@@ -1269,12 +1274,86 @@ def _apply_window_icon(window: tk.Tk | tk.Toplevel) -> None:
         window.iconbitmap(str(icon))
     except Exception:
         pass
+    if sys.platform == "win32":
+        try:
+            _set_win_icons(window, icon)
+        except Exception:
+            pass
+
+
+#: ``WM_SETICON`` wParam values.
+_ICON_SMALL, _ICON_BIG = 0, 1
+_IMAGE_ICON, _LR_LOADFROMFILE = 1, 0x10
+
+
+def _load_icon_handle(path: Path, size: int) -> int:
+    """``LoadImageW`` -- pick the *size* px entry out of the .ico file."""
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    # Without an explicit restype ctypes returns a 32-bit int and silently
+    # truncates the 64-bit HICON / HWND handles.
+    user32.LoadImageW.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR,
+                                  wintypes.UINT, ctypes.c_int, ctypes.c_int,
+                                  wintypes.UINT]
+    user32.LoadImageW.restype = wintypes.HANDLE
+    return int(user32.LoadImageW(None, str(path), _IMAGE_ICON, size, size,
+                                 _LR_LOADFROMFILE) or 0)
+
+
+def _set_win_icons(window: tk.Tk | tk.Toplevel, icon: Path) -> None:
+    """Send the 32 px (title bar) and 64 px (taskbar) icons to the window.
+
+    The window's real top-level HWND is the parent of the Tk widget HWND, so
+    ``WM_SETICON`` must go to ``GetParent``. LoadImageW picks the closest
+    entry from the multi-size .ico, and the 32/64 px entries are downscaled
+    by Windows instead of a 16 px icon being upscaled, which keeps them crisp
+    under 125%/150% display scaling.
+
+    The HICON is intentionally not destroyed: the window keeps using it, and
+    these windows live as long as the process.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.GetParent.argtypes = [wintypes.HWND]
+    user32.GetParent.restype = wintypes.HWND
+    user32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT,
+                                    wintypes.WPARAM, wintypes.LPARAM]
+    user32.SendMessageW.restype = wintypes.LPARAM
+
+    hwnd_child = int(window.winfo_id())
+    hwnd = int(user32.GetParent(hwnd_child) or hwnd_child)
+    for wparam, size in ((_ICON_SMALL, 32), (_ICON_BIG, 64)):
+        hicon = _load_icon_handle(icon, size)
+        if hicon:
+            user32.SendMessageW(hwnd, 0x0080, wparam, hicon)  # WM_SETICON
 
 
 def _new_toplevel(master: tk.Misc, **kwargs) -> tk.Toplevel:
     """``tk.Toplevel`` that already carries the app icon."""
     window = tk.Toplevel(master, **kwargs)
     _apply_window_icon(window)
+    return window
+
+
+def _new_popup(master: tk.Misc) -> tk.Toplevel:
+    """Borderless, *hidden* Toplevel for tooltips and toasts.
+
+    Order matters on Windows: ``iconbitmap``/``winfo_id`` force the HWND to
+    exist, and Tk then maps the window at its default 200x200 size -- a blank
+    box that flashes on screen until the content is laid out.  So the window is
+    withdrawn first and gets no icon at all (a borderless window has no title
+    bar to draw one in).  Callers must size it and call ``deiconify``.
+    """
+    window = tk.Toplevel(master)
+    window.withdraw()
+    window.wm_overrideredirect(True)
+    # A popup must not shadow the main window title: the single-instance guard
+    # locates the running window by title when the activation event is missing.
+    window.title("")
     return window
 
 
@@ -1291,8 +1370,8 @@ class _DialogToplevel(tk.Toplevel):
 
 
 def _show_toast(parent: tk.Widget, message: str, duration: int = 2000) -> None:
-    toast = _new_toplevel(parent)
-    toast.overrideredirect(True)
+    toast = _new_popup(parent)
+    toast.transient(parent)
     lbl = ttk.Label(toast, text=message, padding=(16, 8), background="#333333",
                     foreground="white", font=("Microsoft YaHei", 9))
     lbl.pack()
@@ -1303,9 +1382,11 @@ def _show_toast(parent: tk.Widget, message: str, duration: int = 2000) -> None:
     py = parent.winfo_rooty()
     tw = toast.winfo_reqwidth()
     th = toast.winfo_reqheight()
-    toast.geometry(f"+{px + pw - tw - 20}+{py + ph - th - 40}")
+    # Size and position in one shot: a position-only geometry would let Windows
+    # paint the default 200x200 blank window before the label is laid out.
+    toast.wm_geometry(f"{tw}x{th}+{max(0, px + pw - tw - 20)}+{max(0, py + ph - th - 40)}")
+    toast.deiconify()
     toast.after(duration, toast.destroy)
-    toast.transient(parent)
 
 
 def _show_warning(parent: tk.Widget, title: str, message: str) -> None:
@@ -2629,42 +2710,99 @@ class PlayerDialog(_DialogToplevel):
 
 
 class ToolTip:
-    """Hover tooltip for a widget, showing text returned by text_getter."""
+    """Hover tooltip for a widget, showing text returned by text_getter.
+
+    The popup is created on first use (hidden) and then only shown/hidden, and
+    it is laid out and sized *before* being shown -- creating a fresh Toplevel
+    per hover made Windows paint a blank 200x200 box for a frame at the default
+    position before the text appeared.
+    """
 
     def __init__(self, widget: tk.Widget, text_getter: Callable[[], str]) -> None:
+        self._master = widget
         self._text_getter = text_getter
         self._tw: tk.Toplevel | None = None
+        self._lbl: tk.Message | None = None
+        self._text = ""
+        self._size = (0, 0)
         widget.bind("<Enter>", self._on_enter, add="+")
         widget.bind("<Leave>", self._on_leave, add="+")
         widget.bind("<Motion>", self._on_motion, add="+")
 
+    def _ensure_window(self) -> bool:
+        if self._tw is not None:
+            try:
+                if self._tw.winfo_exists():
+                    return True
+            except tk.TclError:
+                pass
+            self._tw = self._lbl = None
+        try:
+            self._tw = _new_popup(self._master)
+            self._lbl = tk.Message(
+                self._tw, text="", bg="#ffffff", fg="#333",
+                font=("Microsoft YaHei", 9), padx=6, pady=2,
+                relief="solid", borderwidth=1, width=400,
+                aspect=800,
+            )
+            self._lbl.pack()
+            self._text = ""
+            self._size = (0, 0)
+            return True
+        except tk.TclError:
+            self._tw = self._lbl = None
+            return False
+
+    def _place(self, event: tk.Event) -> None:
+        width, height = self._size
+        x = event.x_root + 12
+        y = event.y_root + 8
+        try:
+            max_x = self._tw.winfo_screenwidth() - width - 4
+            max_y = self._tw.winfo_screenheight() - height - 4
+        except (tk.TclError, AttributeError):
+            return
+        x = max(0, min(x, max_x))
+        y = max(0, min(y, max_y))
+        self._tw.wm_geometry(f"{width}x{height}+{x}+{y}")
+
     def _on_enter(self, event: tk.Event) -> None:
-        self.hide()
         text = self._text_getter()
         if not text:
+            self.hide()
             return
-        self._tw = _new_toplevel(event.widget)
-        self._tw.wm_overrideredirect(True)
-        self._tw.wm_geometry(f"+{event.x_root + 12}+{event.y_root + 8}")
-        lbl = tk.Message(
-            self._tw, text=text, bg="#ffffff", fg="#333",
-            font=("Microsoft YaHei", 9), padx=6, pady=2,
-            relief="solid", borderwidth=1, width=400,
-            aspect=800,
-        )
-        lbl.pack()
+        if not self._ensure_window():
+            return
+        if text != self._text:
+            self._lbl.configure(text=text)
+            self._text = text
+            self._tw.update_idletasks()
+            self._size = (max(self._lbl.winfo_reqwidth(), 1),
+                          max(self._lbl.winfo_reqheight(), 1))
+        self._place(event)
+        self._tw.deiconify()
 
     def _on_leave(self, event: tk.Event) -> None:
         self.hide()
 
     def _on_motion(self, event: tk.Event) -> None:
-        if self._tw:
-            self._tw.wm_geometry(f"+{event.x_root + 12}+{event.y_root + 8}")
+        if self._tw is None or not self._size[0]:
+            return
+        try:
+            if not self._tw.winfo_viewable():
+                return
+        except tk.TclError:
+            self._tw = self._lbl = None
+            return
+        self._place(event)
 
     def hide(self) -> None:
-        if self._tw:
-            self._tw.destroy()
-            self._tw = None
+        if self._tw is None:
+            return
+        try:
+            self._tw.withdraw()
+        except tk.TclError:
+            self._tw = self._lbl = None
 
 
 class TreeviewToolTip:
@@ -2680,6 +2818,7 @@ class TreeviewToolTip:
         self._tw: tk.Toplevel | None = None
         self._lbl: tk.Message | None = None
         self._text = ""
+        self._size = (0, 0)
         treeview.bind("<Motion>", self._on_motion, add="+")
         treeview.bind("<Leave>", self._on_leave, add="+")
 
@@ -2715,8 +2854,7 @@ class TreeviewToolTip:
             self._tw = None
             self._lbl = None
         try:
-            self._tw = _new_toplevel(self._tv)
-            self._tw.wm_overrideredirect(True)
+            self._tw = _new_popup(self._tv)
             self._lbl = tk.Message(
                 self._tw, text="", bg="#ffffff", fg="#333",
                 font=("Microsoft YaHei", 9), padx=6, pady=2,
@@ -2724,8 +2862,8 @@ class TreeviewToolTip:
                 aspect=800,
             )
             self._lbl.pack()
-            self._tw.withdraw()
             self._text = ""
+            self._size = (0, 0)
             return True
         except tk.TclError:
             self._tw = None
@@ -2738,7 +2876,17 @@ class TreeviewToolTip:
         if text != self._text:
             self._lbl.configure(text=text)
             self._text = text
-        self._tw.wm_geometry(f"+{event.x_root + 12}+{event.y_root + 8}")
+            # Lay out before showing, otherwise the popup is mapped at the
+            # previous (or default) size and visibly resizes on screen.
+            self._tw.update_idletasks()
+            self._size = (max(self._lbl.winfo_reqwidth(), 1),
+                          max(self._lbl.winfo_reqheight(), 1))
+        width, height = self._size
+        x = event.x_root + 12
+        y = event.y_root + 8
+        max_x = self._tw.winfo_screenwidth() - width - 4
+        max_y = self._tw.winfo_screenheight() - height - 4
+        self._tw.wm_geometry(f"{width}x{height}+{max(0, min(x, max_x))}+{max(0, min(y, max_y))}")
         self._tw.deiconify()
 
     def hide(self) -> None:
@@ -2749,48 +2897,6 @@ class TreeviewToolTip:
         except tk.TclError:
             self._tw = None
             self._lbl = None
-
-
-class ListboxToolTip:
-    """Hover tooltip showing the full text of the listbox item under cursor."""
-
-    def __init__(self, listbox: tk.Listbox) -> None:
-        self._lb = listbox
-        self._tw: tk.Toplevel | None = None
-        listbox.bind("<Motion>", self._on_motion, add="+")
-        listbox.bind("<Leave>", self._on_leave, add="+")
-
-    def _on_motion(self, event: tk.Event) -> None:
-        idx = self._lb.nearest(event.y)
-        if 0 <= idx < self._lb.size():
-            bbox = self._lb.bbox(idx)
-            if bbox and bbox[1] <= event.y <= bbox[1] + bbox[3]:
-                text = self._lb.get(idx)
-                if text:
-                    self._show(event, text)
-                    return
-        self.hide()
-
-    def _on_leave(self, event: tk.Event) -> None:
-        self.hide()
-
-    def _show(self, event: tk.Event, text: str) -> None:
-        self.hide()
-        self._tw = _new_toplevel(self._lb)
-        self._tw.wm_overrideredirect(True)
-        self._tw.wm_geometry(f"+{event.x_root + 12}+{event.y_root + 8}")
-        lbl = tk.Message(
-            self._tw, text=text, bg="#ffffff", fg="#333",
-            font=("Microsoft YaHei", 9), padx=6, pady=2,
-            relief="solid", borderwidth=1, width=400,
-            aspect=800,
-        )
-        lbl.pack()
-
-    def hide(self) -> None:
-        if self._tw:
-            self._tw.destroy()
-            self._tw = None
 
 
 class App(tk.Tk):
