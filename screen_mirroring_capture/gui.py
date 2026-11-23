@@ -2921,6 +2921,9 @@ class App(tk.Tk):
         self._running = False
         self._recording = False
         self._closing = False
+        # Set when the capture worker dies before/while starting; keeps the
+        # failure visible instead of being overwritten by "已停止".
+        self._start_error = ""
         self._stop_event = threading.Event()
         self._capture_thread: threading.Thread | None = None
         self._record_proc: subprocess.Popen | None = None
@@ -2946,6 +2949,7 @@ class App(tk.Tk):
         self._log_tab: str = "current"
         self._ui_queue: queue.Queue[tuple] = queue.Queue()
         self._drain_job: str | None = None
+        self._draining = False
         self._auto_play_last_url: str = ""
         self._auto_play_last_ts: float = 0.0
         self._layout_in_progress: bool = False
@@ -3136,28 +3140,19 @@ class App(tk.Tk):
         _bind_enter_commit(self._name_entry, self._commit_device_name)
 
         ttk.Label(row1, text="网络:").grid(row=0, column=2, sticky="w")
-        self._bind_ip_var = tk.StringVar(value=self._config.get("bind_ip", ""))
-        adapters = list_adapters()
-        adapter_options = ["自动检测"]
-        self._adapter_map: dict[str, str] = {"自动检测": ""}
-        for ip, name in adapters:
-            label = f"{ip} ({name})"
-            adapter_options.append(label)
-            self._adapter_map[label] = ip
+        self._bind_ip_var = tk.StringVar()
+        adapter_options, self._adapter_map = self._collect_adapters()
         self._net_combo = ttk.Combobox(
             row1, textvariable=self._bind_ip_var, values=adapter_options,
             state="readonly",
         )
         saved_ip = self._config.get("bind_ip", "")
+        self._bind_ip_var.set("自动检测")
         if saved_ip:
             for label, ip in self._adapter_map.items():
                 if ip == saved_ip:
                     self._bind_ip_var.set(label)
                     break
-            else:
-                self._bind_ip_var.set("自动检测")
-        else:
-            self._bind_ip_var.set("自动检测")
         self._net_combo.grid(row=0, column=3, sticky="ew", padx=(4, 0))
         self._net_combo.bind("<<ComboboxSelected>>", lambda e: (self._save_device_settings(), self._net_tt.hide(), self.after(10, self.focus_set)))
         _tame_combobox(self._net_combo, self._content_canvas)
@@ -3435,6 +3430,37 @@ class App(tk.Tk):
             self._port_vars[proto].set(str(_DEFAULT_PORTS[proto]))
         self._save_device_settings()
 
+    @staticmethod
+    def _collect_adapters() -> tuple[list[str], dict[str, str]]:
+        """Return (combobox labels, label → IP) for the current adapters."""
+        labels = ["自动检测"]
+        mapping: dict[str, str] = {"自动检测": ""}
+        for ip, name in list_adapters():
+            label = f"{ip} ({name})"
+            labels.append(label)
+            mapping[label] = ip
+        return labels, mapping
+
+    def _refresh_adapters(self) -> None:
+        """Re-read the adapter list and drop a selection that no longer exists.
+
+        The dropdown is filled when the window is built; an IP picked then can
+        be gone by the time the user hits 开始 (Wi-Fi roamed to another network,
+        VPN adapter removed, DHCP lease changed). Binding to it raises
+        WSAEADDRNOTAVAIL and every protocol fails to start for no visible
+        reason, so re-read before each run.
+        """
+        labels, mapping = self._collect_adapters()
+        self._adapter_map = mapping
+        try:
+            self._net_combo.configure(values=labels)
+        except tk.TclError:
+            return
+        current = self._bind_ip_var.get()
+        if current not in mapping:
+            log.warning("网卡 %s 已不在本机，已切换为自动检测", current)
+            self._bind_ip_var.set("自动检测")
+
     def _save_device_settings(self) -> None:
         self._config["device_name"] = self._name_var.get().strip() or "screen-mirroring-capture"
         selected_label = self._bind_ip_var.get()
@@ -3524,18 +3550,20 @@ class App(tk.Tk):
             audio_output = str(Path(folder) / f"airplay_audio_{stamp}.aac")
 
         # ── Commit ────────────────────────────────────────────────────
+        # Re-read the NICs first: the list was built when the window opened,
+        # and a stale address would make every protocol fail to bind.
+        self._refresh_adapters()
         self._save_device_settings()
         self._stop_event.clear()
         self._capture_count = 0
         self._set_running(True)
         bind_ip = self._adapter_map.get(self._bind_ip_var.get(), "")
         if not bind_ip:
-            resolved_ip = get_lan_ip()
-            for label, ip in self._adapter_map.items():
-                if ip == resolved_ip:
-                    self._bind_ip_var.set(label)
-                    bind_ip = resolved_ip
-                    break
+            # Auto mode: resolve for this run only. Writing the result back
+            # into the combobox would pin the address, so a later network
+            # change would leave every start binding a dead IP.
+            bind_ip = get_lan_ip()
+            log.info("自动检测网卡，本次绑定 %s", bind_ip)
         threading.Thread(
             target=self._capture_thread_fn,
             args=(self._config["device_name"], ports, protos, bind_ip, audio_output),
@@ -4135,9 +4163,20 @@ class App(tk.Tk):
                 pass
         except Exception as exc:
             log.error("捕获失败: %s", exc)
-            self._call_ui(self._show_status, f"错误: {exc}", "red")
+            self._call_ui(self._on_start_failed, str(exc))
         finally:
             self._call_ui(self._set_running, False)
+
+    def _on_start_failed(self, detail: str) -> None:
+        """Report why capture could not start, and keep it on screen.
+
+        Previously the error status was queued *before* ``_set_running(False)``
+        and got overwritten by "● 已停止" a few milliseconds later, leaving the
+        user with a silently idle window.
+        """
+        self._start_error = detail
+        self._show_status("● 启动失败", "red")
+        _show_warning(self, "启动失败", detail)
 
     def _on_url(self, url: str) -> None:
         self._load_url_to_ui(url)
@@ -4380,6 +4419,7 @@ class App(tk.Tk):
     def _set_running(self, running: bool) -> None:
         self._running = running
         if running:
+            self._start_error = ""
             self._set_run_state("running")
             self._show_status("● 运行中...", "green")
             # Disable device settings
@@ -4400,6 +4440,9 @@ class App(tk.Tk):
                 self._port_entries[proto].configure(state="normal")
             self._restore_btn.configure(state="normal")
             self._continuous_cb.configure(state="normal")
+            if self._start_error:
+                self._show_status("● 启动失败", "red")
+                return
             cnt = self._capture_count
             if cnt and self._continuous_var.get():
                 self._show_status(f"● 已停止 (共捕获 {cnt} 个)", "red")
@@ -4412,15 +4455,23 @@ class App(tk.Tk):
     def _drain_pending_calls(self) -> None:
         if self._closing:
             return
-        while True:
-            try:
-                fn, args = self._ui_queue.get_nowait()
-            except queue.Empty:
-                break
-            try:
-                fn(*args)
-            except Exception:
-                pass
+        if self._draining:
+            # A modal dialog opened from a callback re-enters the event loop;
+            # without this guard every re-entry would add another timer chain.
+            return
+        self._draining = True
+        try:
+            while not self._closing:
+                try:
+                    fn, args = self._ui_queue.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    fn(*args)
+                except Exception:
+                    pass
+        finally:
+            self._draining = False
         self._drain_job = self.after(50, self._drain_pending_calls)
 
     def _show_status(self, text: str, color: str) -> None:

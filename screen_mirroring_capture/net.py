@@ -90,6 +90,25 @@ def get_lan_ip() -> str:
         s.close()
 
 
+def is_bindable(ip: str) -> bool:
+    """True when *ip* can actually be bound on this host right now.
+
+    An address captured earlier may be gone after a Wi-Fi switch, a VPN
+    adapter going down or a DHCP renewal; binding to it then fails with
+    WSAEADDRNOTAVAIL (10049) and every protocol refuses to start.
+    """
+    if not ip:
+        return True
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.bind((ip, 0))
+        return True
+    except OSError:
+        return False
+    finally:
+        sock.close()
+
+
 def resolve_bind(val: str) -> str:
     """Resolve a bind target to an IP address.
 

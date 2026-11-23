@@ -25,12 +25,12 @@ import logging
 import sys
 import threading
 import uuid
-from http.server import HTTPServer
 from typing import Callable
 
 log = logging.getLogger(__name__)
 
-from .net import get_lan_ip  # noqa: E402
+from .http_util import ReceiverHTTPServer  # noqa: E402
+from .net import get_lan_ip, is_bindable  # noqa: E402
 from .ssdp import SSDPAdvertiser  # noqa: E402
 from .upnp import UPnPHandler  # noqa: E402
 
@@ -41,6 +41,27 @@ PROTOCOLS = ("dlna", "airplay", "cast")
 # In continuous mode only the last URL is returned, so cap the buffer to keep
 # a long-running capture from growing without bound.
 _MAX_COLLECTED = 200
+
+# WSA / errno codes that a plain "OSError" hides from the user.
+# On Windows a port held exclusively by another process surfaces as 10013
+# (WSAEACCES), not 10048 — both mean "that port is taken".
+_SOCKET_HINTS = {
+    13: "无权限，或端口被其他程序独占",
+    98: "端口已被占用",
+    99: "网卡地址无效（当前网络可能已变化）",
+    10013: "无权限，或端口被其他程序独占",
+    10048: "端口已被占用",
+    10049: "网卡地址无效（当前网络可能已变化）",
+}
+
+
+def _explain(exc: BaseException) -> str:
+    """Turn a bind/start failure into something a user can act on."""
+    code = getattr(exc, "winerror", None) or getattr(exc, "errno", None)
+    hint = _SOCKET_HINTS.get(code)
+    if hint:
+        return f"{hint}：{exc}"
+    return str(exc) or exc.__class__.__name__
 
 
 def capture(
@@ -87,6 +108,18 @@ def capture(
         if p not in PROTOCOLS:
             raise ValueError(f"Unknown protocol {p!r}, expected one of {PROTOCOLS}")
 
+    # A bind target remembered from an earlier run may no longer exist (Wi-Fi
+    # switched network, VPN adapter went down, DHCP lease changed). Binding to
+    # it fails with WSAEADDRNOTAVAIL and takes down every protocol, so verify
+    # it first and quietly fall back to auto-detection instead.
+    if bind_ip and not is_bindable(bind_ip):
+        log.warning("%s 已不在本机（网络可能已变化），改用自动检测", bind_ip)
+        print(
+            f"  ⚠️  网卡地址 {bind_ip} 已不存在，改用自动检测",
+            file=sys.stderr,
+        )
+        bind_ip = None
+
     local_ip = bind_ip if bind_ip else get_lan_ip()
     dev_uuid = f"uuid:{uuid.uuid4()}"
 
@@ -105,6 +138,7 @@ def capture(
 
     cleanups: list[Callable[[], None]] = []
     started: list[str] = []
+    errors: dict[str, str] = {}
 
     if "dlna" in protocols:
         try:
@@ -119,30 +153,36 @@ def capture(
             with UPnPHandler._subscribers_lock:
                 UPnPHandler._subscribers.clear()
 
-            server = HTTPServer(("", port), UPnPHandler)
+            server = ReceiverHTTPServer((bind_ip or "", port), UPnPHandler)
             ssdp = SSDPAdvertiser(dev_uuid, location, local_ip)
-            ssdp.start()
-            ssdp_error = getattr(ssdp, "error", None)
-            if ssdp_error:
-                print(
-                    f"  ⚠️  DLNA   SSDP 广播异常: {ssdp_error}"
-                    "（UDP 1900 可能被占用，部分控制器将无法搜索到设备）",
-                    file=sys.stderr,
-                )
-            threading.Thread(target=server.serve_forever, daemon=True).start()
-            cleanups.extend([server.shutdown, ssdp.stop])
+            try:
+                ssdp.start()
+                ssdp_error = getattr(ssdp, "error", None)
+                if ssdp_error:
+                    print(
+                        f"  ⚠️  DLNA   SSDP 广播异常: {ssdp_error}"
+                        "（UDP 1900 可能被占用，部分控制器将无法搜索到设备）",
+                        file=sys.stderr,
+                    )
+                threading.Thread(target=server.serve_forever, daemon=True).start()
+            except Exception:
+                server.server_close()
+                ssdp.stop()
+                raise
+            cleanups.extend([server.shutdown, server.server_close, ssdp.stop])
             started.append("dlna")
             log.info("DLNA advertised on %s:%d", local_ip, port)
             print(f'  📺 DLNA    "{name}" on {local_ip}:{port}', file=sys.stderr)
-        except Exception:
+        except Exception as exc:
             log.warning("Failed to start DLNA", exc_info=True)
+            errors["dlna"] = f"DLNA（端口 {port}）{_explain(exc)}"
             print("  ⚠️  DLNA   failed to start (see --verbose)", file=sys.stderr)
 
     if "airplay" in protocols:
+        ap_port = airplay_port if airplay_port is not None else (port + 1 if "dlna" in protocols else port)
         try:
             from .airplay import AirPlayReceiver
 
-            ap_port = airplay_port if airplay_port is not None else (port + 1 if "dlna" in protocols else port)
             airplay_recv = AirPlayReceiver(
                 name,
                 local_ip,
@@ -151,6 +191,7 @@ def capture(
                 on_play=on_play,
                 audio_output=audio_output,
                 audio_duration=audio_duration,
+                bind_ip=bind_ip,
             )
             airplay_recv.start()
             cleanups.append(airplay_recv.stop)
@@ -159,26 +200,31 @@ def capture(
             print(
                 f'  🍎 AirPlay "{name}" on {local_ip}:{ap_port}', file=sys.stderr
             )
-        except Exception:
+        except Exception as exc:
             log.warning("Failed to start AirPlay", exc_info=True)
+            errors["airplay"] = f"AirPlay（端口 {ap_port}）{_explain(exc)}"
             print("  ⚠️  AirPlay failed to start (see --verbose)", file=sys.stderr)
 
     if "cast" in protocols:
+        cp_port = cast_port
         try:
             from .cast import CastReceiver
 
-            cp_port = cast_port
-            cast_recv = CastReceiver(name, local_ip, cp_port, _handle, on_play=on_play)
+            cast_recv = CastReceiver(
+                name, local_ip, cp_port, _handle, on_play=on_play, bind_ip=bind_ip
+            )
             cast_recv.start()
             started.append("cast")
             cleanups.append(cast_recv.stop)
             log.info("Cast advertised on %s:%d", local_ip, cp_port)
-        except Exception:
+        except Exception as exc:
             log.warning("Failed to start Cast receiver", exc_info=True)
+            errors["cast"] = f"Cast（端口 {cp_port}）{_explain(exc)}"
             print("  ⚠️  Cast   failed to start (see --verbose)", file=sys.stderr)
 
     if not started:
-        raise RuntimeError("All protocols failed to start")
+        detail = "；".join(errors.values()) or "未知原因"
+        raise RuntimeError(f"所有协议都启动失败 — {detail}")
 
     enabled = ", ".join(p.upper() for p in started)
     print(f"\n  Protocols: {enabled}", file=sys.stderr)
