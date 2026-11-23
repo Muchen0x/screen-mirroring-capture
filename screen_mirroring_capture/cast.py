@@ -29,6 +29,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
+from google.protobuf.message import DecodeError
 
 from zeroconf import ServiceInfo, Zeroconf
 from zeroconf._exceptions import NonUniqueNameException
@@ -61,10 +62,14 @@ def _build_message(
     return struct.pack(">I", len(serialized)) + serialized
 
 
-def _parse_message(data: bytes) -> CastMessage:
-    """Parse raw protobuf bytes into a CastMessage."""
+def _parse_message(data: bytes) -> CastMessage | None:
+    """Parse raw protobuf bytes into a CastMessage (``None`` when malformed)."""
     msg = CastMessage()
-    msg.ParseFromString(data)
+    try:
+        msg.ParseFromString(data)
+    except DecodeError:
+        log.debug("Cast: dropping malformed protobuf frame (%d bytes)", len(data))
+        return None
     return msg
 
 
@@ -114,12 +119,14 @@ class CastReceiver:
         port: int,
         on_url: Callable[[str], None],
         on_play: Callable[[], None] | None = None,
+        bind_ip: str | None = None,
     ):
         self._name = friendly_name
         self._ip = local_ip
         self._port = port
         self._on_url = on_url
         self._on_play = on_play
+        self._bind_ip = bind_ip
         self._zc: Zeroconf | None = None
         self._info: ServiceInfo | None = None
         self._stop_event = threading.Event()
@@ -127,18 +134,34 @@ class CastReceiver:
         self._tmpdir: tempfile.TemporaryDirectory | None = None
 
     def start(self) -> None:
+        """Start the receiver; rolls back every allocated resource on failure."""
+        self._stop_event.clear()  # allow restarting after a previous stop()
         self._tmpdir = tempfile.TemporaryDirectory()
-        cert, key = _generate_self_signed_cert(self._tmpdir.name)
+        try:
+            self._start()
+        except Exception:
+            log.debug("Cast: start failed, rolling back", exc_info=True)
+            self.stop()
+            raise
+
+    def _start(self) -> None:
+        tmpdir = self._tmpdir
+        assert tmpdir is not None
+        cert, key = _generate_self_signed_cert(tmpdir.name)
 
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.load_cert_chain(cert, key)
 
         raw = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        raw.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        raw.bind(("", self._port))
-        raw.listen(5)
-        raw.settimeout(2.0)
-        self._server_sock = ctx.wrap_socket(raw, server_side=True)
+        try:
+            raw.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            raw.bind((self._bind_ip or "", self._port))
+            raw.listen(5)
+            raw.settimeout(2.0)
+            self._server_sock = ctx.wrap_socket(raw, server_side=True)
+        except Exception:
+            raw.close()
+            raise
 
         threading.Thread(target=self._accept_loop, daemon=True).start()
 
@@ -175,18 +198,33 @@ class CastReceiver:
 
     def stop(self) -> None:
         self._stop_event.set()
-        if self._zc and self._info:
-            self._zc.unregister_service(self._info)
-            self._zc.close()
-        if self._server_sock:
-            self._server_sock.close()
-        if self._tmpdir:
+        if self._zc is not None:
+            try:
+                if self._info is not None:
+                    self._zc.unregister_service(self._info)
+            except Exception:
+                log.debug("Cast: unregister failed", exc_info=True)
+            finally:
+                self._zc.close()
+                self._zc = None
+                self._info = None
+        if self._server_sock is not None:
+            try:
+                self._server_sock.close()
+            except OSError:
+                pass
+            self._server_sock = None
+        if self._tmpdir is not None:
             self._tmpdir.cleanup()
+            self._tmpdir = None
 
     def _accept_loop(self) -> None:
         while not self._stop_event.is_set():
+            sock = self._server_sock
+            if sock is None:
+                break
             try:
-                conn, addr = self._server_sock.accept()
+                conn, addr = sock.accept()
                 log.debug("Cast connection from %s", addr)
                 threading.Thread(
                     target=self._handle_client,
@@ -218,6 +256,10 @@ class CastReceiver:
                     break
 
                 msg = _parse_message(data)
+                if msg is None:
+                    # Frame boundaries are intact, so a single bad protobuf
+                    # payload must not kill the whole connection.
+                    continue
                 payload = _payload_dict(msg)
                 source = msg.source_id
                 dest = msg.destination_id
@@ -240,6 +282,9 @@ class CastReceiver:
 
         except (OSError, ssl.SSLError, ConnectionResetError):
             pass
+        except Exception:
+            # Never let one malformed frame spam stderr from a worker thread.
+            log.debug("Cast: client handler error", exc_info=True)
         finally:
             try:
                 conn.close()

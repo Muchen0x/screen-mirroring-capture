@@ -19,24 +19,37 @@ log = logging.getLogger(__name__)
 
 
 class AudioCapture:
-    """UDP listener that captures AirPlay RTP audio to a file."""
+    """UDP listener that captures AirPlay RTP audio to a file.
+
+    One instance is shared by the whole AirPlay receiver (see
+    ``AirPlayHandler.audio_capture``) because TEARDOWN normally arrives on a
+    different TCP connection than SETUP.  All state transitions go through
+    ``self._lock`` so the file is closed exactly once and no packet is ever
+    written to a closed handle.
+    """
 
     def __init__(self, bind_addr: str = "", on_done: callable | None = None):
-        self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self._sock: socket.socket | None = socket.socket(
+            socket.AF_INET, socket.SOCK_DGRAM
+        )
         self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self._sock.bind((bind_addr, 0))
         self.port = self._sock.getsockname()[1]
         self._shk: bytes | None = None
+        self._duration: float | None = None
         self._running = False
         self._file = None
         self._thread: threading.Thread | None = None
         self._pkt_count = 0
         self._on_done = on_done
         self._output_path: str | None = None
+        self._lock = threading.Lock()
 
     def start(
         self, output_path: str, shk: bytes | None = None, duration: float | None = None
     ) -> None:
+        if self._sock is None:
+            raise RuntimeError("AudioCapture is closed")
         self._shk = shk
         self._duration = duration
         self._output_path = output_path
@@ -54,15 +67,36 @@ class AudioCapture:
         )
 
     def stop(self) -> int:
-        self._running = False
-        if self._thread:
-            self._thread.join(timeout=2)
-        if self._file:
-            self._file.close()
-            self._file = None
-        n = self._pkt_count
+        """Stop capturing.  Safe to call repeatedly and from several threads."""
+        with self._lock:
+            self._running = False
+        thread = self._thread
+        if thread and thread is not threading.current_thread():
+            thread.join(timeout=2)
+        with self._lock:
+            self._close_file_locked()
+            n = self._pkt_count
         log.debug("AudioCapture: stopped, %d packets captured", n)
         return n
+
+    def close(self) -> None:
+        """Stop and release the UDP socket (receiver shutdown path)."""
+        self.stop()
+        with self._lock:
+            sock, self._sock = self._sock, None
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    def _close_file_locked(self) -> None:
+        if self._file is not None:
+            try:
+                self._file.close()
+            except OSError:
+                log.debug("AudioCapture: failed to close output file", exc_info=True)
+            self._file = None
 
     @property
     def active(self) -> bool:
@@ -71,23 +105,25 @@ class AudioCapture:
     def _loop(self) -> None:
         import time
 
-        start = time.monotonic()
-        self._sock.settimeout(1.0)
+        sock = self._sock
+        if sock is None:
+            return
+        started = time.monotonic()
+        sock.settimeout(1.0)
         while self._running:
-            if self._duration and (time.monotonic() - start) >= self._duration:
+            if self._duration and (time.monotonic() - started) >= self._duration:
                 log.debug("AudioCapture: duration limit reached")
                 break
             try:
-                data, _ = self._sock.recvfrom(8192)
+                data, _ = sock.recvfrom(8192)
                 self._handle_packet(data)
             except socket.timeout:
                 continue
             except OSError:
                 break
-        self._running = False
-        if self._file:
-            self._file.close()
-            self._file = None
+        with self._lock:
+            self._running = False
+            self._close_file_locked()
         if self._on_done and self._output_path:
             self._on_done(self._output_path)
 
@@ -121,9 +157,16 @@ class AudioCapture:
 
         if audio_data and self._file:
             # Wrap raw AAC frame in ADTS header so the file is playable
-            self._file.write(self._adts_header(len(audio_data)))
-            self._file.write(audio_data)
-            self._pkt_count += 1
+            with self._lock:
+                if self._file is None:  # stop() won the race
+                    return
+                try:
+                    self._file.write(self._adts_header(len(audio_data)))
+                    self._file.write(audio_data)
+                except ValueError:
+                    log.debug("AudioCapture: write to closed file", exc_info=True)
+                    return
+                self._pkt_count += 1
 
     @staticmethod
     def _adts_header(frame_len: int) -> bytes:

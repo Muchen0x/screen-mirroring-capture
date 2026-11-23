@@ -8,17 +8,26 @@ carries the video URL we want to capture.
 from __future__ import annotations
 
 import html
+import ipaddress
 import logging
 import re
 import threading
+import time
 import uuid
 from http.server import BaseHTTPRequestHandler
 from typing import Callable
+from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 from . import descriptors
+from .http_util import read_body
 
 log = logging.getLogger(__name__)
+
+# Event subscribers are bounded: every NOTIFY costs a thread, and a controller
+# never needs more than a couple of subscriptions.
+_MAX_SUBSCRIBERS = 32
+_SUBSCRIBER_TTL = 1800.0  # seconds, also the TIMEOUT we advertise
 
 _LAST_CHANGE_STOPPED = (
     "&lt;Event xmlns=&quot;urn:schemas-upnp-org:metadata-1-0/AVT/&quot;&gt;"
@@ -60,15 +69,54 @@ def _send_notify(callback_url: str, sid: str) -> None:
         log.debug("Failed to send NOTIFY to %s", callback_url, exc_info=True)
 
 
+def _parse_timeout(raw: str) -> float:
+    """Parse a UPnP ``TIMEOUT`` header, clamped to our maximum lifetime."""
+    raw = (raw or "").strip()
+    if raw.lower() == "second-infinite":
+        return _SUBSCRIBER_TTL
+    m = re.fullmatch(r"Second-(\d+)", raw, re.IGNORECASE)
+    if not m:
+        return _SUBSCRIBER_TTL
+    return max(60.0, min(float(m.group(1)), _SUBSCRIBER_TTL))
+
+
+def _callback_allowed(url: str, peer_ip: str) -> bool:
+    """Only accept a CALLBACK pointing back at the requesting device.
+
+    ``_send_notify`` POSTs to this URL, so without the check any host on the
+    LAN could make the renderer hit an arbitrary endpoint (router admin page,
+    internal API, …) — a classic SSRF.
+    """
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return False
+    if parsed.scheme != "http" or not parsed.hostname:
+        return False
+    try:
+        host = ipaddress.ip_address(parsed.hostname)
+        peer = ipaddress.ip_address(peer_ip)
+    except ValueError:
+        # A hostname would require DNS resolution; refuse instead of guessing.
+        return False
+    if host == peer:
+        return True
+    return host.is_loopback and peer.is_loopback
+
+
 class UPnPHandler(BaseHTTPRequestHandler):
     """HTTP request handler for a fake DLNA MediaRenderer."""
+
+    # Idle/stalled connections are dropped instead of holding a thread forever.
+    timeout = 60
 
     device_uuid: str = ""
     friendly_name: str = ""
     on_url: Callable[[str], None] | None = None
     on_play: Callable[[], None] | None = None
     _captured: bool = False
-    _subscribers: dict[str, str] = {}
+    # sid -> (callback URL, monotonic expiry)
+    _subscribers: dict[str, tuple[str, float]] = {}
     _subscribers_lock = threading.Lock()
 
     def log_message(self, *_):
@@ -91,9 +139,10 @@ class UPnPHandler(BaseHTTPRequestHandler):
             self._xml(404, b"Not Found")
 
     def do_POST(self):
-        body = self.rfile.read(int(self.headers.get("Content-Length", 0))).decode(
-            "utf-8", errors="replace"
-        )
+        raw = read_body(self)
+        if raw is None:
+            return
+        body = raw.decode("utf-8", errors="replace")
         action = self.headers.get("SOAPAction", "")
 
         if "SetAVTransportURI" in action:
@@ -180,13 +229,56 @@ class UPnPHandler(BaseHTTPRequestHandler):
             self._xml(200, descriptors.soap_response(name, svc))
 
     def do_SUBSCRIBE(self):
-        sid = f"uuid:{uuid.uuid4()}"
+        sid = self.headers.get("SID", "").strip()
         callback = self.headers.get("CALLBACK", "")
+        ttl = _parse_timeout(self.headers.get("TIMEOUT", ""))
         m = re.search(r"<(.+?)>", callback)
-        if m and "AVTransport" in self.path:
-            callback_url = m.group(1)
-            with UPnPHandler._subscribers_lock:
-                UPnPHandler._subscribers[sid] = callback_url
+        callback_url = m.group(1).strip() if m else ""
+
+        if not callback_url and not sid:
+            self._refuse(412, "Missing CALLBACK")
+            return
+        if callback_url and not _callback_allowed(
+            callback_url, self.client_address[0]
+        ):
+            log.warning(
+                "SUBSCRIBE from %s: refusing off-host CALLBACK %r",
+                self.client_address[0],
+                callback_url,
+            )
+            self._refuse(412, "CALLBACK host not allowed")
+            return
+
+        is_new = False
+        with UPnPHandler._subscribers_lock:
+            _prune_subscribers_locked()
+            existing = UPnPHandler._subscribers.get(sid) if sid else None
+            if existing is not None:
+                # Re-SUBSCRIBE with the same SID renews the lease.
+                callback_url = callback_url or existing[0]
+                UPnPHandler._subscribers[sid] = (
+                    callback_url,
+                    time.monotonic() + ttl,
+                )
+            else:
+                if not callback_url:
+                    self._refuse(412, "Unknown SID")
+                    return
+                if len(UPnPHandler._subscribers) >= _MAX_SUBSCRIBERS:
+                    oldest = min(
+                        UPnPHandler._subscribers,
+                        key=lambda k: UPnPHandler._subscribers[k][1],
+                    )
+                    UPnPHandler._subscribers.pop(oldest, None)
+                    log.debug("SUBSCRIBE: evicted oldest subscriber %s", oldest)
+                sid = f"uuid:{uuid.uuid4()}"
+                UPnPHandler._subscribers[sid] = (
+                    callback_url,
+                    time.monotonic() + ttl,
+                )
+                is_new = True
+
+        if is_new:
             log.debug("SUBSCRIBE from %s (SID=%s)", callback_url, sid)
             # UPnP spec: send initial event with current state (SEQ=0)
             threading.Thread(
@@ -197,20 +289,26 @@ class UPnPHandler(BaseHTTPRequestHandler):
 
         self.send_response(200)
         self.send_header("SID", sid)
-        self.send_header("TIMEOUT", "Second-1800")
+        self.send_header("TIMEOUT", f"Second-{int(ttl)}")
         self.send_header("Content-Length", "0")
         self.end_headers()
 
     def do_UNSUBSCRIBE(self):
         sid = self.headers.get("SID", "")
         with UPnPHandler._subscribers_lock:
+            _prune_subscribers_locked()
             UPnPHandler._subscribers.pop(sid, None)
         self.send_response(200)
         self.send_header("Content-Length", "0")
         self.end_headers()
 
     def _on_set_uri(self, body: str) -> None:
-        m = re.search(r"<CurrentURI[^>]*>(.*?)</CurrentURI>", body, re.DOTALL)
+        # Controllers may or may not use a namespace prefix (<u:CurrentURI>).
+        m = re.search(
+            r"<(?:[\w.-]+:)?CurrentURI[^>]*>(.*?)</(?:[\w.-]+:)?CurrentURI>",
+            body,
+            re.DOTALL,
+        )
         if m and self.on_url:
             url = html.unescape(m.group(1).strip())
             UPnPHandler._captured = True
@@ -230,13 +328,18 @@ class UPnPHandler(BaseHTTPRequestHandler):
     def _notify_stopped() -> None:
         """Send LastChange STOPPED event to all AVTransport subscribers."""
         with UPnPHandler._subscribers_lock:
+            _prune_subscribers_locked()
             subs = dict(UPnPHandler._subscribers)
-        for sid, url in subs.items():
+        for sid, (url, _expiry) in subs.items():
             threading.Thread(
                 target=_send_notify,
                 args=(url, sid),
                 daemon=True,
             ).start()
+
+    def _refuse(self, code: int, reason: str) -> None:
+        log.debug("Refusing %s %s: %s", self.command, self.path, reason)
+        self._xml(code, reason.encode())
 
     def _xml(self, code: int, body: bytes) -> None:
         self.send_response(code)
@@ -244,3 +347,13 @@ class UPnPHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+
+def _prune_subscribers_locked() -> None:
+    """Drop expired subscriptions.  Caller must hold ``_subscribers_lock``."""
+    now = time.monotonic()
+    expired = [
+        sid for sid, (_url, expiry) in UPnPHandler._subscribers.items() if expiry <= now
+    ]
+    for sid in expired:
+        del UPnPHandler._subscribers[sid]

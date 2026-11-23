@@ -1,0 +1,73 @@
+"""Tests for AudioCapture lifecycle (shared per receiver, closed once)."""
+
+from __future__ import annotations
+
+import os
+import socket
+import tempfile
+import unittest
+
+from screen_mirroring_capture.audio_capture import AudioCapture
+
+
+class TestAudioCapture(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self._tmp.name, "out.aac")
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _packet(self, payload: bytes) -> bytes:
+        # 12-byte RTP header + payload + 24 bytes of tag/nonce.
+        return b"\x80\x60\x00\x01" + b"\x00" * 8 + payload + b"\x00" * 24
+
+    def test_captures_aac_frames(self):
+        cap = AudioCapture("127.0.0.1")
+        try:
+            cap.start(self.path)
+            sender = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sender.sendto(self._packet(b"\x11\x22\x33\x44"), ("127.0.0.1", cap.port))
+            sender.close()
+            n = cap.stop()
+            self.assertGreaterEqual(n, 1)
+            with open(self.path, "rb") as fh:
+                head = fh.read(2)
+            self.assertEqual(head, b"\xff\xf1", "ADTS header missing")
+        finally:
+            cap.close()
+
+    def test_stop_is_idempotent(self):
+        cap = AudioCapture("127.0.0.1")
+        try:
+            cap.start(self.path)
+            first = cap.stop()
+            second = cap.stop()
+            self.assertEqual(first, second)
+            self.assertFalse(cap.active)
+        finally:
+            cap.close()
+
+    def test_close_releases_udp_port(self):
+        cap = AudioCapture("127.0.0.1")
+        port = cap.port
+        cap.close()
+        self.assertIsNone(cap._sock)
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            probe.bind(("127.0.0.1", port))
+        finally:
+            probe.close()
+
+    def test_duration_limit_stops_capture(self):
+        cap = AudioCapture("127.0.0.1")
+        try:
+            cap.start(self.path, duration=0.2)
+            cap._thread.join(timeout=3)
+            self.assertFalse(cap.active)
+        finally:
+            cap.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

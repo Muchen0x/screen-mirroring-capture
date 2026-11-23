@@ -14,13 +14,14 @@ import re
 import socket
 import sys
 import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler
 from typing import Callable
 
 from cryptography.hazmat.primitives.asymmetric import ed25519
 from zeroconf import ServiceInfo, Zeroconf
 
 from .audio_capture import AudioCapture
+from .http_util import ReceiverHTTPServer, read_body
 from .pairing import HAPSocket, HapSession, fairplay_setup
 
 log = logging.getLogger(__name__)
@@ -63,6 +64,10 @@ class AirPlayHandler(BaseHTTPRequestHandler):
     server_version = "AirTunes/366.0"
     sys_version = ""
 
+    # iOS keeps its control channel open for the whole session; idle it out
+    # eventually so a vanished sender cannot pin a thread forever.
+    timeout = 300
+
     on_url: Callable[[str], None] | None = None
     on_play: Callable[[], None] | None = None
     friendly_name: str = ""
@@ -70,12 +75,14 @@ class AirPlayHandler(BaseHTTPRequestHandler):
     _ltsk: ed25519.Ed25519PrivateKey | None = None
     _audio_output: str | None = None
     _audio_duration: float | None = None
+    # Owned by AirPlayReceiver: one capture per receiver, not per connection,
+    # because TEARDOWN arrives on a different TCP connection than SETUP.
+    audio_capture: AudioCapture | None = None
 
     def setup(self):
         super().setup()
         self._hap = HapSession(ltsk=self._ltsk)
         self._is_encrypted = False
-        self._audio_cap: AudioCapture | None = None
 
     def parse_request(self):
         self._rtsp = bool(self.raw_requestline and b"RTSP/" in self.raw_requestline)
@@ -96,9 +103,8 @@ class AirPlayHandler(BaseHTTPRequestHandler):
         log.debug("AirPlay HTTP: %s", fmt % args)
 
     def do_GET(self):
-        length = int(self.headers.get("Content-Length", 0))
-        if length:
-            self.rfile.read(length)
+        if read_body(self) is None:
+            return
         if self.path in ("/server-info", "/info"):
             self._send_device_info()
         elif self.path == "/playback-info":
@@ -107,8 +113,9 @@ class AirPlayHandler(BaseHTTPRequestHandler):
             self._respond(200, b"")
 
     def do_POST(self):
-        length = int(self.headers.get("Content-Length", 0))
-        body = self.rfile.read(length) if length else b""
+        body = read_body(self)
+        if body is None:
+            return
 
         try:
             if self.path == "/play":
@@ -147,14 +154,14 @@ class AirPlayHandler(BaseHTTPRequestHandler):
                 pass
 
     def do_PUT(self):
-        length = int(self.headers.get("Content-Length", 0))
-        if length:
-            self.rfile.read(length)
+        if read_body(self) is None:
+            return
         self._respond(200, b"")
 
     def do_SETUP(self):
-        length = int(self.headers.get("Content-Length", 0))
-        body = self.rfile.read(length) if length else b""
+        body = read_body(self)
+        if body is None:
+            return
         setup_plist = None
         if body:
             try:
@@ -164,17 +171,21 @@ class AirPlayHandler(BaseHTTPRequestHandler):
 
         if setup_plist and "streams" in setup_plist:
             streams_resp = []
+            cap = AirPlayHandler.audio_capture
             for s in setup_plist["streams"]:
                 shk = s.get("shk")
-                if self._audio_output and not self._audio_cap:
-                    self._audio_cap = AudioCapture(on_done=self.on_url)
-                    self._audio_cap.start(
-                        self._audio_output, shk=shk, duration=self._audio_duration
-                    )
-                    print(
-                        f"  🎙️ Recording audio → {self._audio_output}", file=sys.stderr
-                    )
-                data_port = self._audio_cap.port if self._audio_cap else 7100
+                if cap is not None and not cap.active and self._audio_output:
+                    try:
+                        cap.start(
+                            self._audio_output, shk=shk, duration=self._audio_duration
+                        )
+                        print(
+                            f"  🎙️ Recording audio → {self._audio_output}",
+                            file=sys.stderr,
+                        )
+                    except Exception:
+                        log.warning("AirPlay: failed to start audio capture", exc_info=True)
+                data_port = cap.port if cap else 7100
                 streams_resp.append(
                     {
                         "type": s.get("type", 96),
@@ -202,45 +213,41 @@ class AirPlayHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET_PARAMETER(self):
-        length = int(self.headers.get("Content-Length", 0))
-        body = self.rfile.read(length) if length else b""
+        body = read_body(self)
+        if body is None:
+            return
         if b"volume" in body:
             self._respond(200, b"volume: 0.000000\r\n")
         else:
             self._respond(200, b"")
 
     def do_SET_PARAMETER(self):
-        length = int(self.headers.get("Content-Length", 0))
-        if length:
-            self.rfile.read(length)
+        if read_body(self) is None:
+            return
         self._respond(200, b"")
 
     def do_RECORD(self):
-        length = int(self.headers.get("Content-Length", 0))
-        if length:
-            self.rfile.read(length)
+        if read_body(self) is None:
+            return
         self._respond(200, b"")
 
     def do_TEARDOWN(self):
-        length = int(self.headers.get("Content-Length", 0))
-        if length:
-            self.rfile.read(length)
-        if self._audio_cap:
-            n = self._audio_cap.stop()
+        if read_body(self) is None:
+            return
+        cap = AirPlayHandler.audio_capture
+        if cap is not None and cap.active:
+            n = cap.stop()
             print(f"  🎙️ Audio capture stopped ({n} packets)", file=sys.stderr)
-            self._audio_cap = None
         self._respond(200, b"")
 
     def do_FLUSH(self):
-        length = int(self.headers.get("Content-Length", 0))
-        if length:
-            self.rfile.read(length)
+        if read_body(self) is None:
+            return
         self._respond(200, b"")
 
     def do_SETPEERS(self):
-        length = int(self.headers.get("Content-Length", 0))
-        if length:
-            self.rfile.read(length)
+        if read_body(self) is None:
+            return
         self._respond(200, b"")
 
     def _handle_pair_setup(self, body: bytes) -> None:
@@ -382,6 +389,7 @@ class AirPlayReceiver:
         on_play: Callable[[], None] | None = None,
         audio_output: str | None = None,
         audio_duration: float | None = None,
+        bind_ip: str | None = None,
     ):
         self._name = friendly_name
         self._ip = local_ip
@@ -390,13 +398,30 @@ class AirPlayReceiver:
         self._on_play = on_play
         self._audio_output = audio_output
         self._audio_duration = audio_duration
+        # Only bind to the selected interface; ``local_ip`` may be the
+        # auto-detected address, which should not restrict the listener.
+        self._bind_ip = bind_ip
         self._zc: Zeroconf | None = None
         self._info: ServiceInfo | None = None
-        self._server: HTTPServer | None = None
+        self._server: ReceiverHTTPServer | None = None
+        self._audio_cap: AudioCapture | None = None
 
     def start(self) -> None:
         ltsk = ed25519.Ed25519PrivateKey.generate()
         pk_hex = HapSession(ltsk=ltsk).public_key_hex
+
+        # One capture for the whole receiver: TEARDOWN arrives on a different
+        # TCP connection than SETUP, so it could never reach a per-connection
+        # instance (that leaked a thread, a UDP port and an open .aac per cast).
+        if self._audio_output:
+            try:
+                self._audio_cap = AudioCapture(
+                    bind_addr=self._bind_ip or "", on_done=self._on_url
+                )
+            except OSError:
+                log.warning("AirPlay: audio capture unavailable", exc_info=True)
+                self._audio_cap = None
+        AirPlayHandler.audio_capture = self._audio_cap
 
         AirPlayHandler.on_url = staticmethod(self._on_url)
         AirPlayHandler.on_play = self._on_play
@@ -406,7 +431,9 @@ class AirPlayReceiver:
         AirPlayHandler._audio_output = self._audio_output
         AirPlayHandler._audio_duration = self._audio_duration
 
-        self._server = HTTPServer(("", self._port), AirPlayHandler)
+        self._server = ReceiverHTTPServer(
+            (self._bind_ip or "", self._port), AirPlayHandler
+        )
         threading.Thread(target=self._server.serve_forever, daemon=True).start()
 
         self._info = ServiceInfo(
@@ -427,13 +454,35 @@ class AirPlayReceiver:
                 "acl": "0",
             },
         )
-        self._zc = Zeroconf(interfaces=[self._ip])
-        self._zc.register_service(self._info)
+        try:
+            self._zc = Zeroconf(interfaces=[self._ip])
+            self._zc.register_service(self._info)
+        except Exception:
+            # Do not leave the listening socket behind when mDNS fails.
+            log.debug("AirPlay: mDNS registration failed, rolling back", exc_info=True)
+            self.stop()
+            raise
         log.debug("AirPlay advertised on %s:%d", self._ip, self._port)
 
     def stop(self) -> None:
-        if self._zc and self._info:
-            self._zc.unregister_service(self._info)
-            self._zc.close()
-        if self._server:
+        if self._audio_cap is not None:
+            try:
+                self._audio_cap.close()
+            except Exception:
+                log.debug("AirPlay: failed to close audio capture", exc_info=True)
+            self._audio_cap = None
+        AirPlayHandler.audio_capture = None
+        if self._zc is not None:
+            try:
+                if self._info is not None:
+                    self._zc.unregister_service(self._info)
+            except Exception:
+                log.debug("AirPlay: unregister failed", exc_info=True)
+            finally:
+                self._zc.close()
+                self._zc = None
+                self._info = None
+        if self._server is not None:
             self._server.shutdown()
+            self._server.server_close()
+            self._server = None
