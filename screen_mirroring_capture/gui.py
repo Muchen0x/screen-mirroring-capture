@@ -1920,19 +1920,12 @@ def _start_hang_watchdog(app: App, ft_file, threshold: float = 90.0, interval: f
 _instance_guard: SingleInstance | None = None
 
 
-def run() -> None:
-    """Entry point for the GUI.
-
-    Only one GUI may run at a time: a duplicate launch raises the existing
-    window and exits with :data:`EXIT_ALREADY_RUNNING` instead of opening a
-    second window that would fight over the same device name and ports.
-    """
+def _run_tk_legacy() -> None:
+    """Legacy tkinter GUI entry point (fallback when PySide6 is unavailable)."""
     global _instance_guard
     guard = SingleInstance()
     _instance_guard = guard
     if not guard.acquire():
-        # Prefer the activation event; fall back to locating the window by title
-        # when the owner could not create the event.
         raised = guard.request_activate() or force_foreground(find_window(APP_TITLE))
         if raised:
             log.info("已有实例在运行，已把它调到前台，本次启动退出")
@@ -1949,6 +1942,24 @@ def run() -> None:
         app.mainloop()
     finally:
         guard.release()
+
+
+def run() -> None:
+    """Entry point for the GUI.
+
+    Launches the modern PySide6 Media Stream Workbench by default, falling back
+    to the legacy tkinter interface only when PySide6 is unavailable or
+    ``SMC_FORCE_TK=1`` is set.
+    """
+    if os.environ.get("SMC_FORCE_TK") != "1":
+        try:
+            from .ui.main_window import run_app
+        except ImportError:
+            log.warning("未检测到 PySide6，回退到旧版 tkinter 界面")
+        else:
+            run_app()
+            return
+    _run_tk_legacy()
 
 
 if __name__ == "__main__":
