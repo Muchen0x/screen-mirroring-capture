@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
+import re
 import threading
 from datetime import datetime
 from pathlib import Path
+
+try:
+    import shiboken6
+except ImportError:  # pragma: no cover
+    shiboken6 = None  # type: ignore[assignment]
 
 from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtWidgets import (
@@ -43,6 +49,36 @@ from .theme import (
     WARNING,
     ui_font,
 )
+
+
+_WIN_INVALID_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+_WIN_RESERVED_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{i}" for i in range(1, 10)}
+    | {f"LPT{i}" for i in range(1, 10)}
+)
+
+
+def validate_windows_filename(name: str) -> str | None:
+    """Validate a base filename against Windows filesystem rules; return error string or None."""
+    if not name or not name.strip():
+        return "请输入文件名"
+    if _WIN_INVALID_CHARS.search(name):
+        return '文件名不能包含以下字符：< > : " / \\ | ? * 或控制字符'
+    if name.endswith((" ", ".")):
+        return "文件名不能以空格或英文句点（.）结尾"
+    stem = name.split(".", 1)[0].strip().upper()
+    if stem in _WIN_RESERVED_NAMES:
+        return f"文件名“{name}”为 Windows 保留设备名，请更换其他名称"
+    return None
+
+
+def _qt_is_valid(obj: QObject | None) -> bool:
+    if obj is None:
+        return False
+    if shiboken6 is not None:
+        return bool(shiboken6.isValid(obj))
+    return True
 
 
 # ── Lightweight common dialogs ───────────────────────────────
@@ -425,12 +461,17 @@ class RecordDialog(FramelessDialog):
 
         def worker() -> None:
             dur, text = _get_duration(url)
-            self._bridge.resolved.emit(dur, text, token)
+            if not _qt_is_valid(self) or not _qt_is_valid(self._bridge):
+                return
+            try:
+                self._bridge.resolved.emit(dur, text, token)
+            except RuntimeError:
+                pass
 
         threading.Thread(target=worker, daemon=True).start()
 
     def _on_duration_resolved(self, dur: float | None, text: str, token: int) -> None:
-        if token != self._dur_token:
+        if not _qt_is_valid(self) or token != self._dur_token:
             return
         self._stream_duration = dur
         if dur and dur > 0:
@@ -440,6 +481,10 @@ class RecordDialog(FramelessDialog):
         else:
             self._lbl_hint.setText(text or "直播流，建议设置录制时长")
         self._update_duration_warning()
+
+    def done(self, result: int) -> None:
+        self._dur_token += 1
+        super().done(result)
 
     def _update_preview(self) -> None:
         d = self._dir_edit.text().strip() or "."
@@ -456,12 +501,21 @@ class RecordDialog(FramelessDialog):
             show_notice(self, "提示", "请选择保存目录")
             return
         name = self._name_edit.text().strip()
-        if not name:
-            show_notice(self, "提示", "请输入文件名")
+        name_err = validate_windows_filename(name)
+        if name_err:
+            show_notice(self, "文件名无效", name_err)
             return
-        out = str(Path(d) / f"{name}{self._ext}")
+        out_path = Path(d) / f"{name}{self._ext}"
+        if out_path.exists():
+            if not ask_yes_no(
+                self,
+                "文件已存在",
+                f"目标文件已存在：\n{out_path}\n\n是否覆盖原文件？",
+                danger=True,
+            ):
+                return
         total = self._h_wheel.value() * 3600 + self._m_wheel.value() * 60 + self._s_wheel.value()
-        self.result_tuple = (url, out, float(total) if total > 0 else None)
+        self.result_tuple = (url, str(out_path), float(total) if total > 0 else None)
         self.accept()
 
 

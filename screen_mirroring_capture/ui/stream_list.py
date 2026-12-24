@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from urllib.parse import urlsplit
 
-from PySide6.QtCore import QEvent, QPoint, Qt, Signal
+from PySide6.QtCore import QEvent, QPoint, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QMouseEvent, QPainter
 from PySide6.QtWidgets import (
     QHBoxLayout,
@@ -50,6 +50,16 @@ def _shorten_url(url: str, max_len: int = 54) -> str:
     return compact[: max_len - 18] + "…" + compact[-16:]
 
 
+def _item_uid(item: dict, *, is_history: bool, fallback_idx: int = 0) -> str:
+    """Return a stable unique row identifier so duplicate URLs can be distinguished."""
+    raw_uid = item.get("uid")
+    if raw_uid is not None and str(raw_uid) != "":
+        return str(raw_uid)
+    if is_history and item.get("id") is not None:
+        return f"hist:{item['id']}"
+    return f"row:{fallback_idx}:{item.get('url', '')}"
+
+
 class _StreamRow(QWidget):
     """Compact stream item row with left accent bar and hover-revealed action icons."""
 
@@ -62,9 +72,18 @@ class _StreamRow(QWidget):
     deleteRequested = Signal(dict)
     contextMenuRequested = Signal(dict, QPoint)
 
-    def __init__(self, item: dict, *, is_history: bool, is_selected: bool = False, parent: QWidget | None = None):
+    def __init__(
+        self,
+        item: dict,
+        *,
+        uid: str,
+        is_history: bool,
+        is_selected: bool = False,
+        parent: QWidget | None = None,
+    ):
         super().__init__(parent)
         self._item = item
+        self._uid = uid
         self._is_history = is_history
         self._selected = is_selected
         self._hovered = False
@@ -74,6 +93,7 @@ class _StreamRow(QWidget):
 
         url = item.get("url", "")
         remark = (item.get("remark") or "").strip()
+        self._has_remark = bool(remark)
         time_str = (item.get("time") or "").strip()
         short_time = time_str[-8:-3] if len(time_str) >= 8 else time_str  # HH:MM
         dur = (item.get("duration") or "").strip()
@@ -97,11 +117,11 @@ class _StreamRow(QWidget):
         text_col.setSpacing(1)
 
         title_text = remark if remark else _shorten_url(url, 52)
-        lbl_top = QLabel(title_text, self)
-        lbl_top.setFont(ui_font(9.0, bold=bool(remark or is_selected)))
-        lbl_top.setStyleSheet(f"color: {ACCENT if is_selected else TEXT_PRIMARY}; background: transparent;")
-        lbl_top.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-        text_col.addWidget(lbl_top)
+        self._lbl_top = QLabel(title_text, self)
+        self._lbl_top.setFont(ui_font(9.0, bold=bool(remark or is_selected)))
+        self._lbl_top.setStyleSheet(f"color: {ACCENT if is_selected else TEXT_PRIMARY}; background: transparent;")
+        self._lbl_top.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        text_col.addWidget(self._lbl_top)
 
         meta_parts: list[str] = []
         if short_time:
@@ -162,6 +182,22 @@ class _StreamRow(QWidget):
 
         self._actions_box.setVisible(False)
         lay.addWidget(self._actions_box)
+
+    @property
+    def uid(self) -> str:
+        return self._uid
+
+    @property
+    def item_url(self) -> str:
+        return self._item.get("url", "")
+
+    def set_selected(self, selected: bool) -> None:
+        if self._selected == selected:
+            return
+        self._selected = selected
+        self._lbl_top.setFont(ui_font(9.0, bold=bool(self._has_remark or selected)))
+        self._lbl_top.setStyleSheet(f"color: {ACCENT if selected else TEXT_PRIMARY}; background: transparent;")
+        self.update()
 
     def enterEvent(self, event: QEvent) -> None:
         self._hovered = True
@@ -231,8 +267,14 @@ class StreamListPanel(CardFrame):
         self._queue_items: list[dict] = []
         self._history_items: list[dict] = []
         self._selected_url: str = ""
+        self._selected_uid: str = ""
+        self._row_widgets: list[_StreamRow] = []
         self._player_names: list[str] = []
         self._ipc_mode: str = IPC_MODE_QUEUE
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(150)
+        self._search_timer.timeout.connect(self._rebuild_rows)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(8, 8, 8, 8)
@@ -266,7 +308,7 @@ class StreamListPanel(CardFrame):
         self._search.setFixedHeight(24)
         self._search.setMaximumWidth(160)
         self._search.setClearButtonEnabled(True)
-        self._search.textChanged.connect(self._rebuild_rows)
+        self._search.textChanged.connect(self._on_search_text_changed)
         self._search.setVisible(False)
         bar.addWidget(self._search)
 
@@ -309,10 +351,12 @@ class StreamListPanel(CardFrame):
         selected_url: str,
         player_names: list[str],
         ipc_mode: str,
+        selected_uid: str = "",
     ) -> None:
         self._queue_items = list(queue_items)
         self._history_items = list(history_items)
         self._selected_url = selected_url
+        self._selected_uid = selected_uid
         self._player_names = list(player_names)
         self._ipc_mode = ipc_mode
         self._tabs.set_label("queue", f"本次队列 ({len(self._queue_items)})")
@@ -320,10 +364,23 @@ class StreamListPanel(CardFrame):
         self._btn_ipc.setText("IPC:排队" if ipc_mode == IPC_MODE_QUEUE else "IPC:替换")
         self._rebuild_rows()
 
-    def set_selected_url(self, url: str) -> None:
-        if self._selected_url != url:
-            self._selected_url = url
-            self._rebuild_rows()
+    def set_selected_url(self, url: str, *, uid: str = "") -> None:
+        """Update selected row highlight in place without rebuilding row widgets."""
+        if self._selected_url == url and self._selected_uid == uid:
+            return
+        self._selected_url = url
+        self._selected_uid = uid
+        for row in self._row_widgets:
+            is_sel = self._is_row_selected(row.uid, row.item_url)
+            row.set_selected(is_sel)
+
+    def _is_row_selected(self, uid: str, url: str) -> bool:
+        if self._selected_uid:
+            return uid == self._selected_uid
+        return bool(self._selected_url and url == self._selected_url)
+
+    def _on_search_text_changed(self, _text: str) -> None:
+        self._search_timer.start()
 
     def _on_tab_changed(self, key: str) -> None:
         self._tab = key
@@ -331,9 +388,11 @@ class StreamListPanel(CardFrame):
         self._btn_ipc.setVisible(not is_hist)
         self._btn_dedupe.setVisible(not is_hist)
         self._search.setVisible(is_hist)
+        self._search_timer.stop()
         self._rebuild_rows()
 
     def _rebuild_rows(self) -> None:
+        self._row_widgets.clear()
         while self._rows_lay.count():
             child = self._rows_lay.takeAt(0)
             w = child.widget()
@@ -365,11 +424,13 @@ class StreamListPanel(CardFrame):
             return
 
         # Cap rendered history rows to 150 for snappy scrolling (search filters full history)
-        for it in items[:150]:
+        for idx, it in enumerate(items[:150]):
+            uid = _item_uid(it, is_history=is_hist, fallback_idx=idx)
             row = _StreamRow(
                 it,
+                uid=uid,
                 is_history=is_hist,
-                is_selected=bool(self._selected_url and it.get("url") == self._selected_url),
+                is_selected=self._is_row_selected(uid, it.get("url", "")),
                 parent=self._rows_host,
             )
             row.selected.connect(lambda d, h=is_hist: self.itemSelected.emit(d, h))
@@ -381,6 +442,7 @@ class StreamListPanel(CardFrame):
             row.deleteRequested.connect(lambda d, h=is_hist: self.deleteItem.emit(d, h))
             row.contextMenuRequested.connect(lambda d, pos, h=is_hist: self._show_context_menu(d, pos, h))
             self._rows_lay.addWidget(row)
+            self._row_widgets.append(row)
 
         self._rows_lay.addStretch(1)
 

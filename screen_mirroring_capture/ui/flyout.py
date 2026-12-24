@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from typing import Callable
 
-from PySide6.QtCore import QPoint, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QPainter, QPen
+from PySide6.QtCore import QPoint, QRect, QRectF, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QGuiApplication, QPainter, QPen
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -30,6 +30,42 @@ from .theme import (
     draw_vector_icon,
     ui_font,
 )
+
+
+def _clamp_to_screen(
+    pos: QPoint,
+    size: QSize,
+    anchor: QWidget | None = None,
+    *,
+    margin: int = 4,
+    available_rect: QRect | None = None,
+) -> QPoint:
+    """Clamp a popup/submenu top-left position into the target screen's availableGeometry."""
+    avail = available_rect
+    if avail is None:
+        screen = QGuiApplication.screenAt(pos)
+        if screen is None and anchor is not None:
+            screen = anchor.screen()
+        if screen is None:
+            screen = QGuiApplication.primaryScreen()
+        if screen is None:
+            return pos
+        avail = screen.availableGeometry()
+
+    min_x = avail.left() + margin
+    max_x = avail.right() - size.width() - margin + 1
+    if max_x < min_x:
+        x = avail.left()
+    else:
+        x = max(min_x, min(pos.x(), max_x))
+
+    min_y = avail.top() + margin
+    max_y = avail.bottom() - size.height() - margin + 1
+    if max_y < min_y:
+        y = avail.top()
+    else:
+        y = max(min_y, min(pos.y(), max_y))
+    return QPoint(x, y)
 
 
 class _FlyoutRow(QWidget):
@@ -228,7 +264,7 @@ class SettingsFlyout(QFrame):
             enabled=airplay_on and not state.get("running", False),
             parent=self,
         )
-        r_audio.clicked.connect(lambda: callbacks["toggle_audio_record"](r_audio.is_checked))
+        r_audio.clicked.connect(lambda: self._sync_toggle("audio_record", "toggle_audio_record", r_audio.is_checked))
         outer.addWidget(r_audio)
 
         audio_dir = state.get("audio_output", "") or "同录制目录"
@@ -254,7 +290,7 @@ class SettingsFlyout(QFrame):
             tooltip="开启后输出调试级网络与播放器日志，便于排查问题",
             parent=self,
         )
-        r_verbose.clicked.connect(lambda: callbacks["toggle_verbose"](r_verbose.is_checked))
+        r_verbose.clicked.connect(lambda: self._sync_toggle("verbose", "toggle_verbose", r_verbose.is_checked))
         outer.addWidget(r_verbose)
 
         r_tray = _FlyoutRow(
@@ -264,7 +300,7 @@ class SettingsFlyout(QFrame):
             tooltip="开启后点击标题栏 × 将隐藏到系统托盘并保持后台监听",
             parent=self,
         )
-        r_tray.clicked.connect(lambda: callbacks["toggle_minimize_to_tray"](r_tray.is_checked))
+        r_tray.clicked.connect(lambda: self._sync_toggle("minimize_to_tray", "toggle_minimize_to_tray", r_tray.is_checked))
         outer.addWidget(r_tray)
 
         self.adjustSize()
@@ -274,6 +310,30 @@ class SettingsFlyout(QFrame):
         fn = self._callbacks.get(key)
         if fn:
             fn()
+
+    def _sync_toggle(self, state_key: str, callback_key: str, value: bool) -> None:
+        self._state[state_key] = bool(value)
+        fn = self._callbacks.get(callback_key)
+        if fn:
+            fn(bool(value))
+
+    def _sync_value(self, state_key: str, callback_key: str, value) -> None:
+        self._state[state_key] = value
+        fn = self._callbacks.get(callback_key)
+        if fn:
+            fn(value)
+
+    def _submenu_pos(self, anchor: QWidget, menu: QMenu) -> QPoint:
+        menu_sz = menu.sizeHint()
+        right_pos = anchor.mapToGlobal(QPoint(anchor.width(), 0))
+        screen = QGuiApplication.screenAt(right_pos) or anchor.screen() or QGuiApplication.primaryScreen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            if right_pos.x() + menu_sz.width() > avail.right() - 4:
+                left_pos = anchor.mapToGlobal(QPoint(-menu_sz.width(), 0))
+                return _clamp_to_screen(left_pos, menu_sz, anchor, available_rect=avail)
+            return _clamp_to_screen(right_pos, menu_sz, anchor, available_rect=avail)
+        return right_pos
 
     def _open_auto_player_menu(self, anchor: QWidget) -> None:
         menu = QMenu(self)
@@ -288,8 +348,7 @@ class SettingsFlyout(QFrame):
                 act.setCheckable(True)
                 act.setChecked(name == current)
                 act.triggered.connect(lambda _=False, n=name: self._select_auto_player(n))
-        pos = anchor.mapToGlobal(QPoint(anchor.width(), 0))
-        menu.exec(pos)
+        menu.exec(self._submenu_pos(anchor, menu))
 
     def _select_auto_player(self, name: str) -> None:
         self._state["auto_play_player"] = name
@@ -302,17 +361,17 @@ class SettingsFlyout(QFrame):
         a_kill = menu.addAction("手动播放时杀旧进程")
         a_kill.setCheckable(True)
         a_kill.setChecked(bool(self._state.get("manual_kill_prev", False)))
-        a_kill.triggered.connect(lambda checked: self._callbacks["toggle_manual_kill"](checked))
+        a_kill.triggered.connect(lambda checked: self._sync_toggle("manual_kill_prev", "toggle_manual_kill", checked))
 
         a_direct = menu.addAction("全局直连（跳过 .m3u 列表）")
         a_direct.setCheckable(True)
         a_direct.setChecked(bool(self._state.get("force_direct", False)))
-        a_direct.triggered.connect(lambda checked: self._callbacks["toggle_force_direct"](checked))
+        a_direct.triggered.connect(lambda checked: self._sync_toggle("force_direct", "toggle_force_direct", checked))
 
         a_dedupe = menu.addAction("队列自动去重")
         a_dedupe.setCheckable(True)
         a_dedupe.setChecked(bool(self._state.get("auto_dedupe", False)))
-        a_dedupe.triggered.connect(lambda checked: self._callbacks["toggle_auto_dedupe"](checked))
+        a_dedupe.triggered.connect(lambda checked: self._sync_toggle("auto_dedupe", "toggle_auto_dedupe", checked))
 
         menu.addSeparator()
 
@@ -320,12 +379,12 @@ class SettingsFlyout(QFrame):
         a_ipc_q = menu.addAction("mpv IPC：排队追加 (append-play)")
         a_ipc_q.setCheckable(True)
         a_ipc_q.setChecked(ipc_mode == "append-play")
-        a_ipc_q.triggered.connect(lambda: self._callbacks["set_ipc_mode"]("append-play"))
+        a_ipc_q.triggered.connect(lambda: self._sync_value("mpv_ipc_mode", "set_ipc_mode", "append-play"))
 
         a_ipc_r = menu.addAction("mpv IPC：立即替换 (replace)")
         a_ipc_r.setCheckable(True)
         a_ipc_r.setChecked(ipc_mode == "replace")
-        a_ipc_r.triggered.connect(lambda: self._callbacks["set_ipc_mode"]("replace"))
+        a_ipc_r.triggered.connect(lambda: self._sync_value("mpv_ipc_mode", "set_ipc_mode", "replace"))
 
         menu.addSeparator()
 
@@ -333,8 +392,7 @@ class SettingsFlyout(QFrame):
         a_deb = menu.addAction(f"手动点击防抖：{deb:.1f} 秒…")
         a_deb.triggered.connect(lambda: self._run_and_close("edit_debounce"))
 
-        pos = anchor.mapToGlobal(QPoint(anchor.width(), 0))
-        menu.exec(pos)
+        menu.exec(self._submenu_pos(anchor, menu))
 
     def hideEvent(self, event) -> None:
         super().hideEvent(event)

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import logging
+import threading
 from collections import deque
 from datetime import datetime
 from pathlib import Path
+from typing import TextIO
 
 from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtGui import QColor, QTextCharFormat, QTextCursor
@@ -54,11 +56,13 @@ class _LogBridge(QObject):
 
 
 class QtLogHandler(logging.Handler):
-    """Thread-safe logging handler that writes to session file and emits Qt signal."""
+    """Thread-safe logging handler with persistent file handle and Qt signal bridge."""
 
     def __init__(self) -> None:
         super().__init__()
         self.bridge = _LogBridge()
+        self._file_lock = threading.Lock()
+        self._fh: TextIO | None = None
         LOG_DIR.mkdir(parents=True, exist_ok=True)
         self.log_file = LOG_DIR / f"session_{datetime.now().strftime('%Y-%m-%d_%H-%M-%S')}.log"
 
@@ -75,23 +79,46 @@ class QtLogHandler(logging.Handler):
         except Exception:
             pass
 
+    def _close_handle_locked(self) -> None:
+        if self._fh is not None:
+            try:
+                self._fh.flush()
+            except Exception:
+                pass
+            try:
+                self._fh.close()
+            except Exception:
+                pass
+            self._fh = None
+
     def rotate(self) -> Path:
-        stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-        current = self.log_file
-        candidate = LOG_DIR / f"session_{stamp}.log"
-        idx = 1
-        while candidate.exists() or candidate == current:
-            candidate = LOG_DIR / f"session_{stamp}_{idx}.log"
-            idx += 1
-        self.log_file = candidate
-        return candidate
+        with self._file_lock:
+            self._close_handle_locked()
+            stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+            current = self.log_file
+            candidate = LOG_DIR / f"session_{stamp}.log"
+            idx = 1
+            while candidate.exists() or candidate == current:
+                candidate = LOG_DIR / f"session_{stamp}_{idx}.log"
+                idx += 1
+            self.log_file = candidate
+            return candidate
+
+    def close(self) -> None:
+        with self._file_lock:
+            self._close_handle_locked()
+        super().close()
 
     def _append_file(self, msg: str) -> None:
-        try:
-            with open(self.log_file, "a", encoding="utf-8") as fh:
-                fh.write(msg + "\n")
-        except Exception:
-            pass
+        with self._file_lock:
+            try:
+                if self._fh is None or self._fh.closed:
+                    self.log_file.parent.mkdir(parents=True, exist_ok=True)
+                    self._fh = open(self.log_file, "a", encoding="utf-8")
+                self._fh.write(msg + "\n")
+                self._fh.flush()
+            except Exception:
+                self._close_handle_locked()
 
 
 class LogPanel(QWidget):
@@ -148,6 +175,7 @@ class LogPanel(QWidget):
 
         self._text = QPlainTextEdit(shell)
         self._text.setReadOnly(True)
+        self._text.setUndoRedoEnabled(False)
         self._text.setFont(mono_font(8.8))
         self._text.setLineWrapMode(QPlainTextEdit.WidgetWidth)
         self._text.setMaximumBlockCount(self.MAX_LINES)
@@ -212,9 +240,18 @@ class LogPanel(QWidget):
         self._text.setUpdatesEnabled(False)
         try:
             self._text.clear()
+            cursor = self._text.textCursor()
+            cursor.movePosition(QTextCursor.End)
+            cursor.beginEditBlock()
+            first = True
             for msg, kind in entries:
                 if self._active_filter is None or self._active_filter == kind:
-                    self._append_line_to_view(msg, kind, scroll=False)
+                    fmt = QTextCharFormat()
+                    fmt.setForeground(_color_for_kind(kind, msg))
+                    cursor.setCharFormat(fmt)
+                    cursor.insertText(msg if first else "\n" + msg)
+                    first = False
+            cursor.endEditBlock()
         finally:
             self._text.setUpdatesEnabled(True)
         sb = self._text.verticalScrollBar()

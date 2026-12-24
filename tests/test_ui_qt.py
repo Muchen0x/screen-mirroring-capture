@@ -14,7 +14,7 @@ from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QCoreApplication
+from PySide6.QtCore import QCoreApplication, QEvent, QPoint, QRect, QSize
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import QApplication, QPushButton
 
@@ -24,14 +24,21 @@ from screen_mirroring_capture.single_instance import EXIT_ALREADY_RUNNING
 from screen_mirroring_capture.ui.controls import (
     LogBadgeBar,
     ProtocolChip,
+    RunNoteLabel,
     SegmentedToggle,
     StartButton,
     ToggleSwitch,
     WheelSelector,
 )
-from screen_mirroring_capture.ui.dialogs import PlayerDialog, PortsDialog, RecordDialog
-from screen_mirroring_capture.ui.flyout import SettingsFlyout
-from screen_mirroring_capture.ui.log_panel import LogPanel
+from screen_mirroring_capture.ui.dialogs import (
+    PlayerDialog,
+    PortsDialog,
+    RecordDialog,
+    validate_windows_filename,
+)
+from screen_mirroring_capture.ui.flyout import SettingsFlyout, _clamp_to_screen
+from screen_mirroring_capture.ui.frameless import FramelessWindow, _compute_maximized_minmax
+from screen_mirroring_capture.ui.log_panel import LogPanel, QtLogHandler
 from screen_mirroring_capture.ui.main_window import APP_TITLE, MainWindow, run_app
 from screen_mirroring_capture.ui.stream_list import StreamListPanel
 from screen_mirroring_capture.ui.theme import TEXT_PRIMARY, build_app_stylesheet
@@ -151,6 +158,10 @@ class TestLogPanelAndStreamList(unittest.TestCase):
         sl._on_tab_changed("history")
         self.assertEqual(sl._rows_lay.count() - 1, 2)
         sl._search.setText("movie")
+        # 150ms debounce timer is armed; trigger rebuild directly to verify filtering
+        self.assertTrue(sl._search_timer.isActive())
+        sl._search_timer.stop()
+        sl._rebuild_rows()
         self.assertEqual(sl._rows_lay.count() - 1, 1)
         sl.deleteLater()
 
@@ -599,6 +610,249 @@ class TestMainWindowAndDialogs(unittest.TestCase):
                 w._quitting = True
                 w.close()
                 QCoreApplication.processEvents()
+
+
+class TestPhaseBPolishAndResilience(unittest.TestCase):
+    """Phase B regression tests: Win32/DPI, flyout clamp & sync, stream_list uid/debounce, log_panel, dialogs, controls."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.app = _get_qapp()
+
+    def test_phase_b_frameless_minmax_and_dwm_rounding(self) -> None:
+        # Primary monitor with 40px bottom taskbar
+        self.assertEqual(
+            _compute_maximized_minmax((0, 0, 1920, 1080), (0, 0, 1920, 1040)),
+            (0, 0, 1920, 1040),
+        )
+        # Secondary monitor to the left with negative coordinates
+        self.assertEqual(
+            _compute_maximized_minmax((-1920, 0, 0, 1080), (-1920, 0, 0, 1040)),
+            (0, 0, 1920, 1040),
+        )
+        # Secondary monitor to the right with 40px top taskbar
+        self.assertEqual(
+            _compute_maximized_minmax((1920, 0, 3840, 1080), (1920, 40, 3840, 1080)),
+            (0, 40, 1920, 1040),
+        )
+
+        win = FramelessWindow("TestFrameless")
+        with mock.patch("screen_mirroring_capture.ui.frameless.apply_dwm_round_corners") as mock_dwm:
+            with mock.patch.object(win, "isMaximized", return_value=True):
+                win.changeEvent(QEvent(QEvent.WindowStateChange))
+            mock_dwm.assert_called_with(win, rounded=False)
+
+            with mock.patch.object(win, "isMaximized", return_value=False):
+                win.changeEvent(QEvent(QEvent.WindowStateChange))
+            mock_dwm.assert_called_with(win, rounded=True)
+        win.close()
+        win.deleteLater()
+
+    def test_phase_b_flyout_screen_clamping_and_state_sync(self) -> None:
+        avail = QRect(0, 0, 1280, 720)
+        sz = QSize(256, 300)
+        # Overflow right and bottom
+        p1 = _clamp_to_screen(QPoint(1200, 600), sz, available_rect=avail)
+        self.assertEqual(p1, QPoint(1280 - 256 - 4, 720 - 300 - 4))
+        # Overflow left and top
+        p2 = _clamp_to_screen(QPoint(-50, -20), sz, available_rect=avail)
+        self.assertEqual(p2, QPoint(4, 4))
+
+        calls: list[tuple[str, object]] = []
+        state = {
+            "manual_kill_prev": False,
+            "force_direct": False,
+            "auto_dedupe": False,
+            "mpv_ipc_mode": "append-play",
+            "audio_record": False,
+            "verbose": False,
+            "minimize_to_tray": False,
+        }
+        callbacks = {
+            "edit_device_name": lambda: None,
+            "edit_ports": lambda: None,
+            "set_auto_play_player": lambda v: calls.append(("auto_player", v)),
+            "toggle_manual_kill": lambda v: calls.append(("manual_kill", v)),
+            "toggle_force_direct": lambda v: calls.append(("force_direct", v)),
+            "toggle_auto_dedupe": lambda v: calls.append(("auto_dedupe", v)),
+            "set_ipc_mode": lambda v: calls.append(("ipc", v)),
+            "edit_debounce": lambda: None,
+            "browse_save_dir": lambda: None,
+            "toggle_audio_record": lambda v: calls.append(("audio", v)),
+            "browse_audio_dir": lambda: None,
+            "toggle_verbose": lambda v: calls.append(("verbose", v)),
+            "toggle_minimize_to_tray": lambda v: calls.append(("tray", v)),
+        }
+        fly = SettingsFlyout(callbacks, state)
+        fly._sync_toggle("manual_kill_prev", "toggle_manual_kill", True)
+        fly._sync_toggle("force_direct", "toggle_force_direct", True)
+        fly._sync_value("mpv_ipc_mode", "set_ipc_mode", "replace")
+        self.assertTrue(fly._state["manual_kill_prev"])
+        self.assertTrue(fly._state["force_direct"])
+        self.assertEqual(fly._state["mpv_ipc_mode"], "replace")
+        self.assertIn(("manual_kill", True), calls)
+        self.assertIn(("force_direct", True), calls)
+        self.assertIn(("ipc", "replace"), calls)
+        fly.close()
+        fly.deleteLater()
+
+    def test_phase_b_stream_list_uid_inplace_selection_and_precise_delete(self) -> None:
+        dup_url = _test_stream("dup.m3u8")
+        sl = StreamListPanel()
+        sl.set_data(
+            queue_items=[
+                {"uid": "q:1", "url": dup_url, "remark": "First", "time": "10:00"},
+                {"uid": "q:2", "url": dup_url, "remark": "Second", "time": "10:01"},
+            ],
+            history_items=[],
+            selected_url=dup_url,
+            selected_uid="q:1",
+            player_names=[],
+            ipc_mode="append-play",
+        )
+        rows_before = list(sl._row_widgets)
+        self.assertEqual(len(rows_before), 2)
+        self.assertTrue(rows_before[0]._selected)
+        self.assertFalse(rows_before[1]._selected)
+
+        # In-place selection switch must NOT recreate row widgets
+        sl.set_selected_url(dup_url, uid="q:2")
+        self.assertEqual(sl._row_widgets, rows_before)
+        self.assertIs(sl._row_widgets[0], rows_before[0])
+        self.assertIs(sl._row_widgets[1], rows_before[1])
+        self.assertFalse(rows_before[0]._selected)
+        self.assertTrue(rows_before[1]._selected)
+        sl.deleteLater()
+
+        # Precise delete by uid in MainWindow preserves duplicate URL entry
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            with (
+                mock.patch.object(storage, "CONFIG_FILE", tmp_path / "config.json"),
+                mock.patch.object(storage, "HISTORY_FILE", tmp_path / "history.json"),
+                mock.patch.object(storage, "LOG_DIR", tmp_path / "logs"),
+                mock.patch("screen_mirroring_capture.ui.main_window.MainWindow._probe_url_async"),
+                mock.patch.object(QApplication, "quit"),
+            ):
+                w = MainWindow()
+                w._on_url_captured(dup_url)
+                w._on_url_captured(dup_url)
+                self.assertEqual(len(w._playlist_urls), 2)
+                uid1 = w._playlist_urls[0]["uid"]
+                uid2 = w._playlist_urls[1]["uid"]
+                self.assertNotEqual(uid1, uid2)
+
+                w._on_list_item_delete(w._playlist_urls[0], is_history=False)
+                self.assertEqual(len(w._playlist_urls), 1)
+                self.assertEqual(w._playlist_urls[0]["uid"], uid2)
+
+                w._quitting = True
+                w.close()
+                QCoreApplication.processEvents()
+
+    def test_phase_b_log_panel_persistent_handle_close_and_undo_disabled(self) -> None:
+        panel = LogPanel()
+        self.assertFalse(panel._text.isUndoRedoEnabled())
+        panel.append_current("10:00:00 [INFO] line1", "INFO")
+        panel.append_current("10:00:01 [ERROR] line2", "ERROR")
+        panel._refill_view()
+        self.assertIn("line1", panel._text.toPlainText())
+        self.assertIn("line2", panel._text.toPlainText())
+        panel.deleteLater()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log_dir = Path(tmp) / "logs"
+            with mock.patch("screen_mirroring_capture.ui.log_panel.LOG_DIR", log_dir):
+                handler = QtLogHandler()
+                import logging
+
+                rec = logging.LogRecord("test", logging.INFO, __file__, 1, "hello persistent log", (), None)
+                handler.emit(rec)
+                self.assertIsNotNone(handler._fh)
+                self.assertFalse(handler._fh.closed)
+                first_file = handler.log_file
+                self.assertTrue(first_file.exists())
+                self.assertIn("hello persistent log", first_file.read_text(encoding="utf-8"))
+
+                # rotate() closes old handle so Windows allows unlinking it immediately
+                new_file = handler.rotate()
+                self.assertIsNone(handler._fh)
+                self.assertNotEqual(new_file, first_file)
+                first_file.unlink()
+                self.assertFalse(first_file.exists())
+
+                handler.emit(rec)
+                self.assertIsNotNone(handler._fh)
+                handler.close()
+                self.assertIsNone(handler._fh)
+
+    def test_phase_b_record_dialog_validation_overwrite_and_shiboken_guard(self) -> None:
+        # Windows filename validation
+        self.assertIsNone(validate_windows_filename("recording_20261225"))
+        self.assertIsNone(validate_windows_filename("我的视频 (1)"))
+        self.assertIsNotNone(validate_windows_filename(""))
+        self.assertIsNotNone(validate_windows_filename("   "))
+        self.assertIsNotNone(validate_windows_filename("bad:name"))
+        self.assertIsNotNone(validate_windows_filename("a<b>c"))
+        self.assertIsNotNone(validate_windows_filename("trailing."))
+        self.assertIsNotNone(validate_windows_filename("trailing "))
+        self.assertIsNotNone(validate_windows_filename("CON"))
+        self.assertIsNotNone(validate_windows_filename("nul.mp4"))
+        self.assertIsNotNone(validate_windows_filename("COM1"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            existing = tmp_path / "already_here.mp4"
+            existing.write_bytes(b"data")
+
+            with mock.patch("screen_mirroring_capture.ui.dialogs._get_duration", return_value=(None, "")):
+                dlg = RecordDialog(None, _test_stream("live.mp4"), str(tmp_path), 10.0)
+                dlg._ext = ".mp4"
+
+                # Invalid filename triggers show_notice and does not accept
+                dlg._name_edit.setText("bad*name")
+                with mock.patch("screen_mirroring_capture.ui.dialogs.show_notice") as mock_notice:
+                    dlg._confirm()
+                    mock_notice.assert_called_once()
+                    self.assertIsNone(dlg.result_tuple)
+
+                # Existing file prompts overwrite confirmation
+                dlg._name_edit.setText("already_here")
+                with mock.patch("screen_mirroring_capture.ui.dialogs.ask_yes_no", return_value=False) as mock_ask:
+                    dlg._confirm()
+                    mock_ask.assert_called_once()
+                    self.assertIsNone(dlg.result_tuple)
+
+                with mock.patch("screen_mirroring_capture.ui.dialogs.ask_yes_no", return_value=True) as mock_ask:
+                    dlg._confirm()
+                    mock_ask.assert_called_once()
+                    self.assertIsNotNone(dlg.result_tuple)
+                    self.assertEqual(dlg.result_tuple[1], str(existing))
+
+                # Late duration callback after done() is ignored safely
+                token_before = dlg._dur_token
+                dlg.done(0)
+                self.assertGreater(dlg._dur_token, token_before)
+                dlg._on_duration_resolved(99.0, "01:39", token_before)
+                dlg.deleteLater()
+
+    def test_phase_b_run_note_label_pauses_timer_when_hidden(self) -> None:
+        lbl = RunNoteLabel()
+        lbl.setFixedWidth(80)
+        lbl.set_status("这是一段非常非常长用于触发跑马灯滚动的状态提示文本内容")
+        lbl.show()
+        QCoreApplication.processEvents()
+        self.assertTrue(lbl._timer.isActive())
+
+        lbl.hide()
+        QCoreApplication.processEvents()
+        self.assertFalse(lbl._timer.isActive())
+
+        lbl.show()
+        QCoreApplication.processEvents()
+        self.assertTrue(lbl._timer.isActive())
+        lbl.close()
+        lbl.deleteLater()
 
 
 if __name__ == "__main__":

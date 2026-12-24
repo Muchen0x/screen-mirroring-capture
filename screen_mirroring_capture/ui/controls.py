@@ -669,13 +669,27 @@ class RunNoteLabel(QWidget):
         self._sync_scroll()
         self.update()
 
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._sync_scroll()
+
+    def hideEvent(self, event) -> None:
+        super().hideEvent(event)
+        self._timer.stop()
+
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         self._sync_scroll()
 
+    def _is_effectively_visible(self) -> bool:
+        if not self.isVisible():
+            return False
+        win = self.window()
+        return win is None or (win.isVisible() and not win.isMinimized())
+
     def _sync_scroll(self) -> None:
         fm = QFontMetrics(ui_font(8.8))
-        if fm.horizontalAdvance(self._text) > self.width() - 4 and self.isVisible():
+        if fm.horizontalAdvance(self._text) > self.width() - 4 and self._is_effectively_visible():
             if not self._timer.isActive():
                 self._timer.start()
         else:
@@ -683,7 +697,7 @@ class RunNoteLabel(QWidget):
             self._timer.stop()
 
     def _on_tick(self) -> None:
-        if not self.isVisible():
+        if not self._is_effectively_visible():
             self._timer.stop()
             return
         fm = QFontMetrics(ui_font(8.8))

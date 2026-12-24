@@ -33,8 +33,14 @@ from .theme import (
     ui_font,
 )
 
-# Win32 hit-test constants
+# Win32 window message & hit-test constants
+_WM_GETMINMAXINFO = 0x0024
 _WM_NCHITTEST = 0x0084
+_MONITOR_DEFAULTTONEAREST = 0x00000002
+_DWMWA_WINDOW_CORNER_PREFERENCE = 33
+_DWMWCP_DONOTROUND = 1
+_DWMWCP_ROUND = 2
+
 _HTCLIENT = 1
 _HTCAPTION = 2
 _HTLEFT = 10
@@ -47,16 +53,59 @@ _HTBOTTOMLEFT = 16
 _HTBOTTOMRIGHT = 17
 
 
-def apply_dwm_round_corners(widget: QWidget) -> None:
-    """Ask Windows 11 DWM to apply native rounded corners + shadow to a frameless window."""
+class _WIN32_POINT(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+
+class _WIN32_RECT(ctypes.Structure):
+    _fields_ = [
+        ("left", ctypes.c_long),
+        ("top", ctypes.c_long),
+        ("right", ctypes.c_long),
+        ("bottom", ctypes.c_long),
+    ]
+
+
+class _WIN32_MINMAXINFO(ctypes.Structure):
+    _fields_ = [
+        ("ptReserved", _WIN32_POINT),
+        ("ptMaxSize", _WIN32_POINT),
+        ("ptMaxPosition", _WIN32_POINT),
+        ("ptMinTrackSize", _WIN32_POINT),
+        ("ptMaxTrackSize", _WIN32_POINT),
+    ]
+
+
+class _WIN32_MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", ctypes.c_uint),
+        ("rcMonitor", _WIN32_RECT),
+        ("rcWork", _WIN32_RECT),
+        ("dwFlags", ctypes.c_uint),
+    ]
+
+
+def _compute_maximized_minmax(
+    rc_monitor: tuple[int, int, int, int],
+    rc_work: tuple[int, int, int, int],
+) -> tuple[int, int, int, int]:
+    """Compute (ptMaxPosition.x, ptMaxPosition.y, ptMaxSize.x, ptMaxSize.y) relative to monitor."""
+    mon_l, mon_t, _mon_r, _mon_b = rc_monitor
+    wrk_l, wrk_t, wrk_r, wrk_b = rc_work
+    return (wrk_l - mon_l, wrk_t - mon_t, wrk_r - wrk_l, wrk_b - wrk_t)
+
+
+def apply_dwm_round_corners(widget: QWidget, *, rounded: bool = True) -> None:
+    """Ask Windows 11 DWM to toggle native rounded corners (round when normal, square when maximized)."""
     if sys.platform != "win32":
         return
     try:
         hwnd = int(widget.winId())
         dwmapi = ctypes.windll.dwmapi
-        # DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_ROUND = 2
-        pref = ctypes.c_int(2)
-        dwmapi.DwmSetWindowAttribute(hwnd, 33, ctypes.byref(pref), ctypes.sizeof(pref))
+        pref = ctypes.c_int(_DWMWCP_ROUND if rounded else _DWMWCP_DONOTROUND)
+        dwmapi.DwmSetWindowAttribute(
+            hwnd, _DWMWA_WINDOW_CORNER_PREFERENCE, ctypes.byref(pref), ctypes.sizeof(pref)
+        )
     except Exception:
         pass
 
@@ -245,8 +294,51 @@ class TitleBar(QWidget):
         super().mouseReleaseEvent(event)
 
 
+def _win32_getminmaxinfo(widget: QWidget, msg_ptr) -> tuple[bool, int]:
+    """Handle Win32 WM_GETMINMAXINFO so maximizing respects taskbar & secondary monitor work area."""
+    if sys.platform != "win32":
+        return False, 0
+    try:
+        from ctypes import wintypes
+
+        msg = wintypes.MSG.from_address(int(msg_ptr))
+        if msg.message != _WM_GETMINMAXINFO:
+            return False, 0
+
+        user32 = ctypes.windll.user32
+        hmon = user32.MonitorFromWindow(msg.hWnd, _MONITOR_DEFAULTTONEAREST)
+        if not hmon:
+            return False, 0
+        mi = _WIN32_MONITORINFO()
+        mi.cbSize = ctypes.sizeof(_WIN32_MONITORINFO)
+        if not user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+            return False, 0
+
+        pos_x, pos_y, max_w, max_h = _compute_maximized_minmax(
+            (mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right, mi.rcMonitor.bottom),
+            (mi.rcWork.left, mi.rcWork.top, mi.rcWork.right, mi.rcWork.bottom),
+        )
+        mmi = _WIN32_MINMAXINFO.from_address(msg.lParam)
+        mmi.ptMaxPosition.x = pos_x
+        mmi.ptMaxPosition.y = pos_y
+        mmi.ptMaxSize.x = max_w
+        mmi.ptMaxSize.y = max_h
+
+        dpr = widget.devicePixelRatioF() or 1.0
+        min_w = widget.minimumWidth()
+        min_h = widget.minimumHeight()
+        if min_w > 0:
+            mmi.ptMinTrackSize.x = max(mmi.ptMinTrackSize.x, int(round(min_w * dpr)))
+        if min_h > 0:
+            mmi.ptMinTrackSize.y = max(mmi.ptMinTrackSize.y, int(round(min_h * dpr)))
+        return True, 0
+    except Exception:
+        pass
+    return False, 0
+
+
 def _win32_nchittest(widget: QWidget, msg_ptr, titlebar: TitleBar | None, resizable: bool) -> tuple[bool, int]:
-    """Handle Win32 WM_NCHITTEST for smooth edge resizing and titlebar drag/Aero Snap."""
+    """Handle Win32 WM_NCHITTEST using physical GetWindowRect coords for mixed-DPI multi-monitor safety."""
     if sys.platform != "win32":
         return False, 0
     try:
@@ -256,21 +348,27 @@ def _win32_nchittest(widget: QWidget, msg_ptr, titlebar: TitleBar | None, resiza
         if msg.message != _WM_NCHITTEST:
             return False, 0
 
-        # Extract signed 16-bit screen coords from lParam
+        # Extract signed 16-bit physical screen coords from lParam
         lp = msg.lParam
         gx = ctypes.c_short(lp & 0xFFFF).value
         gy = ctypes.c_short((lp >> 16) & 0xFFFF).value
 
+        win_rect = _WIN32_RECT()
+        if not ctypes.windll.user32.GetWindowRect(msg.hWnd, ctypes.byref(win_rect)):
+            return False, 0
+
+        rx = gx - win_rect.left
+        ry = gy - win_rect.top
+        rw = win_rect.right - win_rect.left
+        rh = win_rect.bottom - win_rect.top
         dpr = widget.devicePixelRatioF() or 1.0
-        local = widget.mapFromGlobal(QPoint(int(round(gx / dpr)), int(round(gy / dpr))))
-        w, h = widget.width(), widget.height()
-        b = RESIZE_BORDER
+        b_px = max(4, int(round(RESIZE_BORDER * dpr)))
 
         if resizable and not widget.isMaximized():
-            left = local.x() < b
-            right = local.x() >= w - b
-            top = local.y() < b
-            bottom = local.y() >= h - b
+            left = rx < b_px
+            right = rx >= rw - b_px
+            top = ry < b_px
+            bottom = ry >= rh - b_px
             if top and left:
                 return True, _HTTOPLEFT
             if top and right:
@@ -289,6 +387,7 @@ def _win32_nchittest(widget: QWidget, msg_ptr, titlebar: TitleBar | None, resiza
                 return True, _HTBOTTOM
 
         if titlebar is not None and titlebar.isVisible():
+            local = QPoint(int(round(rx / dpr)), int(round(ry / dpr)))
             tb_pos = titlebar.mapFrom(widget, local)
             if titlebar.rect().contains(tb_pos) and not titlebar.is_interactive_child_at(tb_pos):
                 return True, _HTCAPTION
@@ -368,17 +467,23 @@ class FramelessWindow(QWidget):
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
-        apply_dwm_round_corners(self)
+        apply_dwm_round_corners(self, rounded=not self.isMaximized())
 
     def changeEvent(self, event: QEvent) -> None:
         super().changeEvent(event)
         if event.type() == QEvent.WindowStateChange:
-            self.title_bar.sync_maximized(self.isMaximized())
-            m = 0 if self.isMaximized() else 1
+            is_max = self.isMaximized()
+            self.title_bar.sync_maximized(is_max)
+            m = 0 if is_max else 1
             self._outer_layout.setContentsMargins(m, m, m, m)
+            apply_dwm_round_corners(self, rounded=not is_max)
+            self.update()
 
     def nativeEvent(self, event_type, message):
         if event_type in (b"windows_generic_MSG", "windows_generic_MSG"):
+            handled, result = _win32_getminmaxinfo(self, message)
+            if handled:
+                return True, result
             handled, result = _win32_nchittest(self, message, self.title_bar, self._resizable)
             if handled:
                 return True, result
@@ -387,12 +492,12 @@ class FramelessWindow(QWidget):
     def paintEvent(self, _event) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, True)
-        p.fillRect(self.rect(), QColor(BG_SURFACE))
-        if not self.isMaximized():
-            pen = QPen(QColor(BORDER_COLOR), 1.0)
-            p.setPen(pen)
-            p.setBrush(Qt.NoBrush)
-            p.drawRect(QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0))
+        if self.isMaximized():
+            p.fillRect(self.rect(), QColor(BG_SURFACE))
+        else:
+            p.setPen(QPen(QColor(BORDER_COLOR), 1.0))
+            p.setBrush(QColor(BG_SURFACE))
+            p.drawRoundedRect(QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0), RADIUS, RADIUS)
 
 
 class FramelessDialog(QDialog):

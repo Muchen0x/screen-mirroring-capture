@@ -89,10 +89,10 @@ from .controls import (
     ToastOverlay,
 )
 from .dialogs import PlayerDialog, PortsDialog, RecordDialog, ask_text, ask_yes_no, show_notice
-from .flyout import SettingsFlyout
+from .flyout import SettingsFlyout, _clamp_to_screen
 from .frameless import FramelessWindow, GlobalInteractionFilter
 from .log_panel import LogPanel, QtLogHandler
-from .stream_list import StreamListPanel
+from .stream_list import StreamListPanel, _item_uid
 from .theme import (
     ACCENT,
     ACCENT_SOFT,
@@ -174,6 +174,8 @@ class MainWindow(FramelessWindow):
 
         self._current_url = ""
         self._current_remark = ""
+        self._selected_uid = ""
+        self._next_queue_uid = 0
         self._stream_duration: float | None = None
         self._stream_info_cache: dict[str, dict] = {}
         self._probe_pending: set[str] = set()
@@ -624,9 +626,9 @@ class MainWindow(FramelessWindow):
         if not ask_yes_no(self, "清除日志", msg, danger=True):
             return
         cur_file = self._log_handler.log_file if self._log_handler else None
-        self._log_panel.clear_active_view(cur_file)
         if tab == "current" and self._log_handler:
             self._log_handler.rotate()
+        self._log_panel.clear_active_view(cur_file)
         self._toast.show_message("日志已清除")
 
     # ── Receiver Header & Settings ───────────────────────────
@@ -798,7 +800,7 @@ class MainWindow(FramelessWindow):
         fly = SettingsFlyout(callbacks, state, self)
         fly.closed.connect(self._on_flyout_closed)
         anchor = self._btn_more.mapToGlobal(QPoint(self._btn_more.width() - fly.width(), self._btn_more.height() + 4))
-        fly.move(anchor)
+        fly.move(_clamp_to_screen(anchor, fly.size(), self._btn_more))
         fly.show()
         self._flyout = fly
 
@@ -1002,9 +1004,10 @@ class MainWindow(FramelessWindow):
 
     # ── Hero Stream Workbench & Probing ──────────────────────
 
-    def _load_url_to_ui(self, url: str, *, record_history: bool, remark: str = "") -> None:
+    def _load_url_to_ui(self, url: str, *, record_history: bool, remark: str = "", selected_uid: str = "") -> None:
         self._current_url = url
         self._current_remark = remark
+        self._selected_uid = selected_uid
         self._stream_duration = None
         self._url_edit.setText(url)
         self._url_edit.setToolTip(url)
@@ -1013,11 +1016,15 @@ class MainWindow(FramelessWindow):
             info = self._stream_info_cache.get(url, {})
             _add_history_record(url, info, remark=remark)
             self._history_records = _load_history()
-            self._append_to_playlist(url, remark)
+            item = self._append_to_playlist(url, remark)
+            if item is not None:
+                self._selected_uid = str(item.get("uid", ""))
 
         self._sync_hero_state()
-        self._stream_list.set_selected_url(url)
-        self._refresh_stream_list()
+        if record_history:
+            self._refresh_stream_list()
+        else:
+            self._stream_list.set_selected_url(url, uid=self._selected_uid)
         self._probe_url_async(url)
 
     def _sync_hero_state(self) -> None:
@@ -1149,15 +1156,17 @@ class MainWindow(FramelessWindow):
             queue_items=self._playlist_urls,
             history_items=self._history_records,
             selected_url=self._current_url,
+            selected_uid=self._selected_uid,
             player_names=list(self._config.get("players", {}).keys()),
             ipc_mode=_get_ipc_mode(self._config),
         )
 
-    def _on_list_item_selected(self, item: dict, _is_history: bool) -> None:
+    def _on_list_item_selected(self, item: dict, is_history: bool) -> None:
         url = item.get("url", "")
         if not url:
             return
-        self._load_url_to_ui(url, record_history=False, remark=item.get("remark", ""))
+        uid = _item_uid(item, is_history=is_history)
+        self._load_url_to_ui(url, record_history=False, remark=item.get("remark", ""), selected_uid=uid)
 
     def _on_list_item_play(self, item: dict) -> None:
         url = item.get("url", "")
@@ -1193,15 +1202,22 @@ class MainWindow(FramelessWindow):
         self._toast.show_message("已加入本次队列")
 
     def _on_list_item_delete(self, item: dict, is_history: bool) -> None:
-        url = item.get("url", "")
         if is_history:
             rec_id = item.get("id")
             with _HISTORY_LOCK:
-                records = [r for r in _load_history() if r.get("id") != rec_id]
+                if rec_id is not None:
+                    records = [r for r in _load_history() if r.get("id") != rec_id]
+                else:
+                    uid = item.get("uid")
+                    records = [r for r in _load_history() if (uid is None or r.get("uid") != uid)]
                 _save_history(records)
                 self._history_records = records
         else:
-            self._playlist_urls = [e for e in self._playlist_urls if e is not item and e.get("url") != url]
+            uid = item.get("uid")
+            if uid is not None and str(uid) != "":
+                self._playlist_urls = [e for e in self._playlist_urls if e.get("uid") != uid]
+            else:
+                self._playlist_urls = [e for e in self._playlist_urls if e is not item]
             self._write_playlist()
         self._refresh_stream_list()
         self._sync_hero_state()
@@ -1461,12 +1477,15 @@ class MainWindow(FramelessWindow):
         self._manual_player_procs.clear()
         self._ipc_pipe = ""
 
-    def _append_to_playlist(self, url: str, remark: str = "") -> None:
+    def _append_to_playlist(self, url: str, remark: str = "") -> dict | None:
         if not url:
-            return
+            return None
         cached = self._stream_info_cache.get(url)
         item = _make_playlist_item(url, remark=remark, info=cached)
+        self._next_queue_uid += 1
+        item["uid"] = f"q:{self._next_queue_uid}"
         self._playlist_urls.append(item)
+        return item
 
     def _write_playlist(self) -> None:
         if not self._playlist_urls:
@@ -1675,7 +1694,9 @@ class MainWindow(FramelessWindow):
 
         if self._log_handler is not None:
             logging.getLogger().removeHandler(self._log_handler)
-            _merge_session_to_history(self._log_handler.log_file)
+            log_file = self._log_handler.log_file
+            self._log_handler.close()
+            _merge_session_to_history(log_file)
             self._log_handler = None
 
         self._tray.hide()
