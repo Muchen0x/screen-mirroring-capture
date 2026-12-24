@@ -21,10 +21,12 @@ import tempfile
 import threading
 import time
 import tkinter as tk
+from collections import deque
 from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, ttk
 from typing import Callable
+from urllib.parse import urlsplit
 
 from . import PROTOCOLS, capture
 from .net import get_lan_ip, list_adapters
@@ -41,6 +43,7 @@ from .single_instance import (
 APP_TITLE = "screen-mirroring-capture v1.7.0"
 
 log = logging.getLogger(__name__)
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 # ── Configuration ────────────────────────────────────────────
 
@@ -383,7 +386,7 @@ def _find_tool(name: str) -> str | None:
     Returns:
         Full path to the tool executable, or None if not found.
     """
-    exe_name = f"{name}.exe"
+    exe_name = f"{name}.exe" if sys.platform == "win32" else name
     try:
         cfg = _load_config()
         ffmpeg_dir = cfg.get("ffmpeg_dir", "")
@@ -642,7 +645,7 @@ def _get_duration(url: str) -> tuple[float | None, str]:
             ffprobe, "-v", "quiet", "-print_format", "json",
             "-show_format", "-allowed_extensions", "ALL", "-extension_picky", "0", url,
         ]
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=15, creationflags=subprocess.CREATE_NO_WINDOW)
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=15, creationflags=_NO_WINDOW)
         if result.returncode == 0:
             data = json.loads(result.stdout)
             duration = float(data["format"]["duration"])
@@ -712,7 +715,7 @@ def _get_stream_info(url: str) -> dict:
             "-show_format", "-show_streams", "-allowed_extensions", "ALL",
             "-extension_picky", "0", url,
         ]
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=15, creationflags=subprocess.CREATE_NO_WINDOW)
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=15, creationflags=_NO_WINDOW)
         if result.returncode == 0:
             return json.loads(result.stdout)
     except Exception:
@@ -818,7 +821,7 @@ def _build_record_cmd(ffmpeg: str, url: str, output: str, duration: float | None
     """
     cmd = [ffmpeg, "-hide_banner", "-loglevel", "info", "-stats",
            "-thread_queue_size", "512", "-i", url, "-c", "copy"]
-    if url.lower().endswith((".m3u8", ".m3u")):
+    if urlsplit(url).path.lower().endswith((".m3u8", ".m3u")):
         cmd[1:1] = ["-allowed_extensions", "ALL", "-allowed_segment_extensions", "ALL", "-extension_picky", "0",
                     "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "2",
                     "-reconnect_max_retries", "5", "-http_persistent", "0"]
@@ -2936,6 +2939,7 @@ class App(tk.Tk):
 
         self._running = False
         self._recording = False
+        self._record_stop_requested = False
         self._closing = False
         # Set when the capture worker dies before/while starting; keeps the
         # failure visible instead of being overwritten by "已停止".
@@ -4416,6 +4420,7 @@ class App(tk.Tk):
         cmd = _build_record_cmd(ffmpeg, url, output, duration)
         log.info("开始录制 → %s", output)
         self._recording = True
+        self._record_stop_requested = False
         self._stop_rec_btn.configure(state="normal")
         self._rec_btn.configure(state="disabled")
         self._rec_status_var.set(f"● 录制中  {Path(output).name}")
@@ -4427,16 +4432,16 @@ class App(tk.Tk):
             try:
                 proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                                         stderr=subprocess.PIPE, universal_newlines=True, bufsize=1,
-                                        creationflags=subprocess.CREATE_NO_WINDOW)
+                                        creationflags=_NO_WINDOW)
                 self._record_proc = proc
-                stderr_lines = []
+                stderr_lines: deque[str] = deque(maxlen=200)
                 for line in proc.stderr:
                     stderr_lines.append(line.rstrip())
                     info = _parse_ffmpeg_progress(line)
                     if info:
                         self._call_ui(self._update_progress, info, duration)
                 proc.wait()
-                if proc.returncode == 0 or proc.returncode == 255:
+                if proc.returncode == 0 or (proc.returncode == 255 and self._record_stop_requested):
                     self._call_ui(log.info, "录制完成 → %s", output)
                     self._call_ui(self._rec_status_var.set, f"● 录制完成  {Path(output).name}")
                     self._call_ui(lambda: self._progress_var.set(re.sub(
@@ -4485,8 +4490,10 @@ class App(tk.Tk):
     def _stop_recording(self) -> None:
         proc = self._record_proc
         if proc and proc.poll() is None:
+            self._record_stop_requested = True
             try:
                 proc.stdin.write("q\n")
+                proc.stdin.flush()
                 proc.stdin.close()
             except Exception:
                 pass

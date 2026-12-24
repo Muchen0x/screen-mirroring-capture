@@ -141,13 +141,16 @@ class AudioCapture:
             return
 
         if self._shk:
-            from Crypto.Cipher import ChaCha20_Poly1305
+            from cryptography.exceptions import InvalidTag
+            from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 
             try:
-                c = ChaCha20_Poly1305.new(key=self._shk, nonce=nonce)
-                c.update(aad)
-                audio_data = c.decrypt_and_verify(payload, tag)
-            except ValueError:
+                audio_data = ChaCha20Poly1305(self._shk).decrypt(
+                    nonce.rjust(12, b"\x00"),
+                    payload + tag,
+                    aad,
+                )
+            except (InvalidTag, ValueError):
                 # Decryption failed — might be a control packet
                 return
         else:

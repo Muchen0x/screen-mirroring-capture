@@ -1,0 +1,115 @@
+"""Unit tests for CLI duration parsing, GUI pure helpers, atomic writes, and CastReceiver."""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+import warnings
+from pathlib import Path
+
+from screen_mirroring_capture.__main__ import _parse_duration
+from screen_mirroring_capture.cast import CastReceiver, _generate_self_signed_cert
+from screen_mirroring_capture.gui import (
+    _atomic_write_text,
+    _build_record_cmd,
+    _format_size,
+    _parse_ffmpeg_progress,
+    _parse_port,
+    _parse_stream_info,
+)
+
+
+class TestCLIDuration(unittest.TestCase):
+    def test_valid_formats(self):
+        self.assertEqual(_parse_duration("30"), 30.0)
+        self.assertEqual(_parse_duration("05:30"), 330.0)
+        self.assertEqual(_parse_duration("01:02:03"), 3723.0)
+        self.assertAlmostEqual(_parse_duration("00:00:01.5"), 1.5)
+
+    def test_invalid_formats_raise(self):
+        for bad in ("", "0", "-5", "1:2:3:4", "abc", "01:-10"):
+            with self.assertRaises(ValueError, msg=f"expected ValueError for {bad!r}"):
+                _parse_duration(bad)
+
+
+class TestGUIHelpers(unittest.TestCase):
+    def test_build_record_cmd_detects_m3u8_with_query_params(self):
+        hls_url = "live/channel/stream.m3u8?txSecret=abc123&txTime=67890"
+        cmd = _build_record_cmd("ffmpeg", hls_url, "out.mp4", duration=120.0)
+        self.assertIn("-reconnect", cmd)
+        self.assertIn("-allowed_extensions", cmd)
+        self.assertIn("-t", cmd)
+        self.assertIn("120.0", cmd)
+
+    def test_build_record_cmd_plain_mp4_skips_hls_flags(self):
+        cmd = _build_record_cmd("ffmpeg", "media/video.mp4?token=1", "out.mp4")
+        self.assertNotIn("-reconnect", cmd)
+        self.assertNotIn("-t", cmd)
+
+    def test_parse_port(self):
+        self.assertEqual(_parse_port("9090"), 9090)
+        self.assertEqual(_parse_port(1), 1)
+        self.assertEqual(_parse_port(65535), 65535)
+        for bad in (0, -1, 65536, "", "abc", None):
+            self.assertIsNone(_parse_port(bad))
+
+    def test_format_size_and_progress(self):
+        self.assertEqual(_format_size("512kB"), "512 KB")
+        self.assertEqual(_format_size("2048kB"), "2.00 MB")
+        prog = _parse_ffmpeg_progress("frame=100 size=   1536kB time=00:01:23.45 speed=1.25x")
+        self.assertEqual(prog, {"time": "00:01:23.45", "size": "1536kB", "speed": "1.25x"})
+
+    def test_parse_stream_info(self):
+        raw = {
+            "format": {"duration": "3661.0", "bit_rate": "2500000"},
+            "streams": [
+                {
+                    "codec_type": "video",
+                    "codec_name": "h264",
+                    "profile": "High",
+                    "width": 1920,
+                    "height": 1080,
+                    "r_frame_rate": "60000/1001",
+                },
+                {"codec_type": "audio", "codec_name": "aac", "sample_rate": "48000"},
+            ],
+        }
+        info = _parse_stream_info(raw)
+        self.assertEqual(info["duration"], "01:01:01")
+        self.assertEqual(info["bitrate"], "2500 kbps")
+        self.assertEqual(info["resolution"], "1920x1080")
+        self.assertEqual(info["video_codec"], "H264 (High)")
+        self.assertEqual(info["audio_codec"], "AAC")
+        self.assertEqual(info["fps"], "59.94 fps")
+
+    def test_atomic_write_text(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "sub" / "config.json"
+            _atomic_write_text(target, '{"ok": true}')
+            self.assertEqual(target.read_text(encoding="utf-8"), '{"ok": true}')
+            _atomic_write_text(target, '{"ok": 2}')
+            self.assertEqual(target.read_text(encoding="utf-8"), '{"ok": 2}')
+            # No leftover temp files
+            self.assertEqual([p.name for p in target.parent.iterdir()], ["config.json"])
+
+
+class TestCastReceiverImprovements(unittest.TestCase):
+    def test_unique_device_uuid_per_instance(self):
+        r1 = CastReceiver("TV1", "127.0.0.1", 8009, lambda _u: None)
+        r2 = CastReceiver("TV2", "127.0.0.1", 8010, lambda _u: None)
+        self.assertNotEqual(r1._device_uuid, r2._device_uuid)
+        self.assertEqual(len(r1._device_uuid), 16)
+
+    def test_cert_generation_emits_no_deprecation_warning(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", DeprecationWarning)
+                cert, key = _generate_self_signed_cert(tmp)
+                self.assertTrue(Path(cert).is_file())
+                self.assertTrue(Path(key).is_file())
+            dep_warnings = [w for w in caught if issubclass(w.category, DeprecationWarning)]
+            self.assertEqual(dep_warnings, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

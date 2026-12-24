@@ -21,6 +21,7 @@ import ssl
 import struct
 import tempfile
 import threading
+import uuid
 import datetime
 from pathlib import Path
 from typing import Callable
@@ -89,6 +90,7 @@ def _generate_self_signed_cert(tmpdir: str) -> tuple[str, str]:
 
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 
+    now = datetime.datetime.now(datetime.timezone.utc)
     subject = issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "CastReceiver")])
     cert = (
         x509.CertificateBuilder()
@@ -96,8 +98,8 @@ def _generate_self_signed_cert(tmpdir: str) -> tuple[str, str]:
         .issuer_name(issuer)
         .public_key(key.public_key())
         .serial_number(x509.random_serial_number())
-        .not_valid_before(datetime.datetime.utcnow())
-        .not_valid_after(datetime.datetime.utcnow() + datetime.timedelta(days=365))
+        .not_valid_before(now)
+        .not_valid_after(now + datetime.timedelta(days=365))
         .sign(key, hashes.SHA256())
     )
 
@@ -132,6 +134,9 @@ class CastReceiver:
         self._stop_event = threading.Event()
         self._server_sock: socket.socket | None = None
         self._tmpdir: tempfile.TemporaryDirectory | None = None
+        self._device_uuid: str = uuid.uuid4().hex[:16]
+        self._clients: set[ssl.SSLSocket] = set()
+        self._clients_lock = threading.Lock()
 
     def start(self) -> None:
         """Start the receiver; rolls back every allocated resource on failure."""
@@ -165,7 +170,7 @@ class CastReceiver:
 
         threading.Thread(target=self._accept_loop, daemon=True).start()
 
-        device_uuid = "aabbccdd"
+        device_uuid = self._device_uuid
         self._info = ServiceInfo(
             "_googlecast._tcp.local.",
             f"Chromecast-{device_uuid}._googlecast._tcp.local.",
@@ -214,6 +219,14 @@ class CastReceiver:
             except OSError:
                 pass
             self._server_sock = None
+        with self._clients_lock:
+            clients = list(self._clients)
+            self._clients.clear()
+        for conn in clients:
+            try:
+                conn.close()
+            except OSError:
+                pass
         if self._tmpdir is not None:
             self._tmpdir.cleanup()
             self._tmpdir = None
@@ -243,6 +256,9 @@ class CastReceiver:
                 break
 
     def _handle_client(self, conn: ssl.SSLSocket) -> None:
+        conn.settimeout(60.0)
+        with self._clients_lock:
+            self._clients.add(conn)
         try:
             while not self._stop_event.is_set():
                 header = self._recv_exact(conn, 4)
@@ -252,7 +268,7 @@ class CastReceiver:
                 if length > 65536:
                     break
                 data = self._recv_exact(conn, length)
-                if not data:
+                if data is None:
                     break
 
                 msg = _parse_message(data)
@@ -286,6 +302,8 @@ class CastReceiver:
             # Never let one malformed frame spam stderr from a worker thread.
             log.debug("Cast: client handler error", exc_info=True)
         finally:
+            with self._clients_lock:
+                self._clients.discard(conn)
             try:
                 conn.close()
             except OSError:

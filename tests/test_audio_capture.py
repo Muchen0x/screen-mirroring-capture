@@ -68,6 +68,37 @@ class TestAudioCapture(unittest.TestCase):
         finally:
             cap.close()
 
+    def test_captures_encrypted_aac_frames(self):
+        from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+
+        shk = os.urandom(32)
+        nonce8 = os.urandom(8)
+        rtp_hdr = b"\x80\x60\x00\x02" + b"\x01\x02\x03\x04\x05\x06\x07\x08"
+        aad = rtp_hdr[4:12]
+        plain_aac = b"\xde\xad\xbe\xef\xaa\xbb"
+        ct_and_tag = ChaCha20Poly1305(shk).encrypt(nonce8.rjust(12, b"\x00"), plain_aac, aad)
+        pkt = rtp_hdr + ct_and_tag + nonce8
+
+        cap = AudioCapture("127.0.0.1")
+        try:
+            cap.start(self.path, shk=shk)
+            sender = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sender.sendto(pkt, ("127.0.0.1", cap.port))
+            sender.close()
+            import time
+
+            deadline = time.monotonic() + 2.0
+            while cap._pkt_count < 1 and time.monotonic() < deadline:
+                time.sleep(0.02)
+            n = cap.stop()
+            self.assertGreaterEqual(n, 1)
+            with open(self.path, "rb") as fh:
+                data = fh.read()
+            self.assertEqual(data[:2], b"\xff\xf1")
+            self.assertEqual(data[7 : 7 + len(plain_aac)], plain_aac)
+        finally:
+            cap.close()
+
 
 if __name__ == "__main__":
     unittest.main()

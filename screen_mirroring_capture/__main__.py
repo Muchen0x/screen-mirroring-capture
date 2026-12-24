@@ -12,6 +12,22 @@ import sys
 from screen_mirroring_capture import PROTOCOLS, capture
 
 
+def _parse_duration(raw: str) -> float:
+    """Parse ``SS``, ``MM:SS``, or ``HH:MM:SS`` duration into positive seconds."""
+    parts = raw.strip().split(":")
+    if not parts or len(parts) > 3:
+        raise ValueError(f"invalid duration format: {raw!r} (expected HH:MM:SS, MM:SS, or SS)")
+    total = 0.0
+    for part, mult in zip(reversed(parts), (1, 60, 3600)):
+        val = float(part)
+        if val < 0:
+            raise ValueError(f"duration must be non-negative: {raw!r}")
+        total += val * mult
+    if total <= 0:
+        raise ValueError(f"duration must be positive: {raw!r}")
+    return total
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description=(
@@ -85,11 +101,13 @@ examples:
     else:
         logging.basicConfig(level=logging.WARNING)
 
-    # Parse --duration HH:MM:SS to seconds for audio capture
+    # Parse --duration (HH:MM:SS, MM:SS, or SS) to seconds for audio capture
     audio_dur = None
     if args.duration:
-        parts = args.duration.split(":")
-        audio_dur = sum(float(p) * m for p, m in zip(parts, [3600, 60, 1]))
+        try:
+            audio_dur = _parse_duration(args.duration)
+        except ValueError as exc:
+            parser.error(str(exc))
 
     url = capture(
         name=args.name,
