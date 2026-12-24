@@ -45,9 +45,15 @@ from ..media import (
     _make_playlist_item,
     _parse_ffmpeg_progress,
     _parse_stream_info,
+    _parse_time_to_seconds,
 )
 from ..net import get_lan_ip, list_adapters
-from ..single_instance import EXIT_ALREADY_RUNNING, SingleInstance
+from ..single_instance import (
+    EXIT_ALREADY_RUNNING,
+    SingleInstance,
+    find_window,
+    force_foreground,
+)
 from ..storage import (
     IPC_MODE_QUEUE,
     IPC_MODE_REPLACE,
@@ -111,6 +117,17 @@ log = logging.getLogger(__name__)
 
 _PLAYLIST_STEMS = ("vlc", "mpv", "mpc-hc", "mpc-hc64", "mpc-be", "mpc-be64", "potplayer", "potplayermini64")
 _WIDE_THRESHOLD = 820
+
+
+def _format_stream_summary(info: dict) -> str:
+    """Format parsed stream info (or error dict) into a single display line."""
+    if not info:
+        return "视频流"
+    if "error" in info:
+        return f"无法探测：{info['error']}"
+    line1, line2 = _format_stream_info(info)
+    parts = [p for p in (line1, line2) if p]
+    return " · ".join(parts) if parts else "视频流"
 
 
 class _WorkerBridge(QObject):
@@ -898,6 +915,10 @@ class MainWindow(FramelessWindow):
         ports = dict(self._proto_ports)
         continuous = self._continuous_chip.isChecked()
         device_name = self._device_name
+        explicit_bind_ip = self._bind_ip or None
+        dlna_port = ports.get("dlna", _DEFAULT_PORTS["dlna"])
+        airplay_port = ports.get("airplay", _DEFAULT_PORTS["airplay"])
+        cast_port = ports.get("cast", _DEFAULT_PORTS["cast"])
 
         def worker() -> None:
             try:
@@ -907,23 +928,29 @@ class MainWindow(FramelessWindow):
 
                     self._bridge.captureReady.emit(bind_ip)
                     capture(
-                        device_name=device_name,
-                        ports=ports,
+                        name=device_name,
+                        port=dlna_port,
+                        airplay_port=airplay_port,
+                        cast_port=cast_port,
                         protocols=protos,
-                        bind_ip=bind_ip,
+                        bind_ip=explicit_bind_ip,
                         stop_event=self._stop_event,
                         on_url=on_url,
                         audio_output=audio_output,
+                        continuous=True,
                     )
                 else:
                     self._bridge.captureReady.emit(bind_ip)
                     url = capture(
-                        device_name=device_name,
-                        ports=ports,
+                        name=device_name,
+                        port=dlna_port,
+                        airplay_port=airplay_port,
+                        cast_port=cast_port,
                         protocols=protos,
-                        bind_ip=bind_ip,
+                        bind_ip=explicit_bind_ip,
                         stop_event=self._stop_event,
                         audio_output=audio_output,
+                        continuous=False,
                     )
                     if url:
                         self._bridge.urlCaptured.emit(url)
@@ -1002,8 +1029,7 @@ class MainWindow(FramelessWindow):
         if has_url:
             cached = self._stream_info_cache.get(self._current_url)
             if cached:
-                txt = _format_stream_info(cached)
-                self._lbl_stream_info.setText(txt or "视频流")
+                self._lbl_stream_info.setText(_format_stream_summary(cached))
                 self._lbl_stream_info.setVisible(True)
             else:
                 self._lbl_stream_info.setText("探测流信息…")
@@ -1015,7 +1041,7 @@ class MainWindow(FramelessWindow):
         for i in range(self._players_layout.count()):
             w = self._players_layout.itemAt(i).widget()
             if w is not None:
-                w.setEnabled(can_play)
+                w.setEnabled(True if w.property("always_enabled") else can_play)
 
     def _probe_url_async(self, url: str) -> None:
         if not url:
@@ -1043,7 +1069,8 @@ class MainWindow(FramelessWindow):
 
     def _on_stream_info_ready(self, url: str, info: dict, seq: int) -> None:
         self._probe_pending.discard(url)
-        if info:
+        has_error = isinstance(info, dict) and "error" in info
+        if info and not has_error:
             self._stream_info_cache[url] = info
             # Sync metadata into playlist and history
             for entry in self._playlist_urls:
@@ -1067,10 +1094,14 @@ class MainWindow(FramelessWindow):
             self._refresh_stream_list()
 
         if seq == self._probe_seq and url == self._current_url:
-            if info:
+            if has_error:
+                self._stream_duration = None
+                self._lbl_stream_info.setText(_format_stream_summary(info))
+            elif info:
                 self._stream_duration = info.get("duration_sec")
-                self._lbl_stream_info.setText(_format_stream_info(info) or "视频流")
+                self._lbl_stream_info.setText(_format_stream_summary(info))
             else:
+                self._stream_duration = None
                 self._lbl_stream_info.setText("实时流 / 未知格式")
 
     # ── Inline Remark Editing ────────────────────────────────
@@ -1234,6 +1265,7 @@ class MainWindow(FramelessWindow):
 
         if not players:
             btn_add = RoundButton("+ 添加播放器", variant="subtle", height=26, parent=self._hero_card)
+            btn_add.setProperty("always_enabled", True)
             btn_add.clicked.connect(self._open_player_dialog)
             self._players_layout.addWidget(btn_add)
 
@@ -1483,6 +1515,7 @@ class MainWindow(FramelessWindow):
         self._btn_stop_rec.setVisible(True)
         self._rec_progress.setRange(0, 100 if (duration and duration > 0) else 0)
         self._rec_progress.setValue(0)
+        self._lbl_rec_info.setStyleSheet(f"color: {TEXT_PRIMARY}; background: transparent;")
         self._lbl_rec_info.setText(f"正在录制 → {Path(output).name}")
         self._rec_strip.setVisible(True)
 
@@ -1511,16 +1544,25 @@ class MainWindow(FramelessWindow):
                     stderr_tail.append(line)
                     prog = _parse_ffmpeg_progress(line)
                     if prog:
-                        sec = prog.get("time_sec", 0.0)
-                        sz = prog.get("size_bytes", 0)
-                        parts = [_format_duration(sec)]
-                        if sz > 0:
-                            parts.append(_format_size(sz))
+                        time_str = prog.get("time", "")
+                        sec = _parse_time_to_seconds(time_str) if time_str else 0.0
+                        size_raw = prog.get("size", "")
+                        speed = prog.get("speed", "")
+                        parts: list[str] = []
+                        if sec > 0:
+                            parts.append(_format_duration(sec))
+                        elif time_str:
+                            parts.append(time_str)
+                        if size_raw:
+                            parts.append(_format_size(size_raw))
+                        if speed:
+                            parts.append(speed)
                         pct = -1
-                        if duration and duration > 0:
+                        if duration and duration > 0 and sec > 0:
                             pct = max(0, min(100, int(sec / duration * 100)))
                             parts.append(f"{pct}%")
-                        self._bridge.recordProgress.emit("录制中 · " + " · ".join(parts), pct)
+                        if parts:
+                            self._bridge.recordProgress.emit("录制中 · " + " · ".join(parts), pct)
                 rc = proc.wait()
                 self._record_proc = None
                 ok = rc == 0 or (self._record_stop_requested and rc in (0, 255))
@@ -1596,18 +1638,31 @@ class MainWindow(FramelessWindow):
             self._hide_to_tray()
             return
 
+        if self._recording and not self._closing:
+            ok = ask_yes_no(
+                self,
+                "正在录制",
+                "当前正在录制视频流，关闭窗口将停止并尝试封装已录制内容，确定要退出吗？",
+                danger=True,
+            )
+            if not ok:
+                self._quitting = False
+                event.ignore()
+                return
+
         self._closing = True
         self._stop_event.set()
         if self._capture_thread and self._capture_thread.is_alive():
             self._capture_thread.join(timeout=1.5)
 
-        if self._record_proc and self._record_proc.poll() is None:
+        proc = self._record_proc
+        if proc is not None and proc.poll() is None:
             self._stop_recording()
             try:
-                self._record_proc.wait(timeout=1.5)
+                proc.wait(timeout=1.5)
             except Exception:
                 try:
-                    self._record_proc.kill()
+                    proc.kill()
                 except Exception:
                     pass
 
@@ -1625,6 +1680,7 @@ class MainWindow(FramelessWindow):
 
         self._tray.hide()
         event.accept()
+        QApplication.quit()
 
 
 def run_app() -> None:
@@ -1632,7 +1688,11 @@ def run_app() -> None:
     _cleanup_stale_files()
     instance = SingleInstance()
     if not instance.acquire():
-        instance.signal_existing()
+        raised = instance.request_activate() or force_foreground(find_window(APP_TITLE))
+        if raised:
+            log.info("已有实例在运行，已将其调到前台，本次启动退出")
+        else:
+            log.warning("已有实例在运行，但未能将其调到前台，本次启动退出")
         sys.exit(EXIT_ALREADY_RUNNING)
 
     app = QApplication.instance() or QApplication(sys.argv)

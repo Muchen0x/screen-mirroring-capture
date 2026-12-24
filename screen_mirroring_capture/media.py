@@ -146,8 +146,17 @@ def _parse_time_to_seconds(time_str: str) -> float:
     return 0.0
 
 
-def _format_size(raw: str) -> str:
-    """Convert ffmpeg size string (e.g. 12345kB) to auto-scaled human-readable format."""
+def _format_size(raw: str | int | float) -> str:
+    """Convert a byte count or ffmpeg size string (e.g. 12345kB) to human-readable format."""
+    if isinstance(raw, (int, float)):
+        val = max(0.0, float(raw))
+        if val >= 1024 ** 3:
+            return f"{val / (1024 ** 3):.2f} GB"
+        if val >= 1024 ** 2:
+            return f"{val / (1024 ** 2):.2f} MB"
+        if val >= 1024:
+            return f"{val / 1024:.0f} KB"
+        return f"{int(val)} B"
     m = re.match(r"(\d+)(\w+)", raw.strip())
     if not m:
         return raw
@@ -203,10 +212,16 @@ def _get_stream_info(url: str) -> dict:
 
 def _parse_stream_info(data: dict) -> dict:
     """Parse stream information from ffprobe output."""
-    info = {}
+    if not isinstance(data, dict):
+        return {}
+    if "error" in data:
+        return {"error": str(data["error"])}
+    info: dict = {}
     if "format" in data:
         duration = float(data["format"].get("duration", 0))
         info["duration"] = _format_duration(duration) if duration > 0 else "直播中"
+        if duration > 0:
+            info["duration_sec"] = duration
         bitrate = int(data["format"].get("bit_rate", 0))
         if bitrate > 0:
             info["bitrate"] = f"{bitrate // 1000} kbps"

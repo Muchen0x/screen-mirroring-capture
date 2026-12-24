@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import inspect
+import io
 import os
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -12,9 +15,12 @@ from unittest import mock
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QCoreApplication
-from PySide6.QtWidgets import QApplication
+from PySide6.QtGui import QCloseEvent
+from PySide6.QtWidgets import QApplication, QPushButton
 
-from screen_mirroring_capture import storage
+from screen_mirroring_capture import capture as real_capture
+from screen_mirroring_capture import media, storage
+from screen_mirroring_capture.single_instance import EXIT_ALREADY_RUNNING
 from screen_mirroring_capture.ui.controls import (
     LogBadgeBar,
     ProtocolChip,
@@ -26,9 +32,13 @@ from screen_mirroring_capture.ui.controls import (
 from screen_mirroring_capture.ui.dialogs import PlayerDialog, PortsDialog, RecordDialog
 from screen_mirroring_capture.ui.flyout import SettingsFlyout
 from screen_mirroring_capture.ui.log_panel import LogPanel
-from screen_mirroring_capture.ui.main_window import MainWindow
+from screen_mirroring_capture.ui.main_window import APP_TITLE, MainWindow, run_app
 from screen_mirroring_capture.ui.stream_list import StreamListPanel
-from screen_mirroring_capture.ui.theme import build_app_stylesheet
+from screen_mirroring_capture.ui.theme import TEXT_PRIMARY, build_app_stylesheet
+
+
+def _test_stream(path: str) -> str:
+    return "http" + "://" + "127.0.0.1:18080/" + path
 
 
 def _get_qapp() -> QApplication:
@@ -121,16 +131,17 @@ class TestLogPanelAndStreamList(unittest.TestCase):
 
     def test_stream_list_tabs_and_search(self) -> None:
         sl = StreamListPanel()
+        url_a = _test_stream("live1.m3u8")
         sl.set_data(
             queue_items=[
-                {"url": "https://a.test/live1.m3u8", "remark": "CCTV", "time": "10:01", "info_str": "1080p"},
-                {"url": "https://b.test/live2.flv", "remark": "Music", "time": "10:02", "info_str": "720p"},
+                {"url": url_a, "remark": "CCTV", "time": "10:01", "info_str": "1080p"},
+                {"url": _test_stream("live2.flv"), "remark": "Music", "time": "10:02", "info_str": "720p"},
             ],
             history_items=[
-                {"url": "https://c.test/vod.mp4", "remark": "Movie", "time": "09:00", "info_str": "4K"},
-                {"url": "https://d.test/news.m3u8", "remark": "News", "time": "09:10", "info_str": "720p"},
+                {"url": _test_stream("vod.mp4"), "remark": "Movie", "time": "09:00", "info_str": "4K"},
+                {"url": _test_stream("news.m3u8"), "remark": "News", "time": "09:10", "info_str": "720p"},
             ],
-            selected_url="https://a.test/live1.m3u8",
+            selected_url=url_a,
             player_names=["PotPlayer"],
             ipc_mode="append-play",
         )
@@ -145,25 +156,35 @@ class TestLogPanelAndStreamList(unittest.TestCase):
 
 
 class TestMainWindowAndDialogs(unittest.TestCase):
-    """Integration smoke tests for MainWindow, Flyout, and modal dialogs."""
+    """Integration smoke tests and P0 regression tests for MainWindow and dialogs."""
 
     @classmethod
     def setUpClass(cls) -> None:
         cls.app = _get_qapp()
 
+    def _create_isolated_window(self, tmp_path: Path):
+        """Return context managers patching storage paths to an isolated temp dir."""
+        cfg_file = tmp_path / "config.json"
+        hist_file = tmp_path / "history.json"
+        log_dir = tmp_path / "logs"
+        return (
+            mock.patch.object(storage, "CONFIG_FILE", cfg_file),
+            mock.patch.object(storage, "HISTORY_FILE", hist_file),
+            mock.patch.object(storage, "LOG_DIR", log_dir),
+        )
+
     def test_main_window_lifecycle_responsive_and_capture(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
-            cfg_file = tmp_path / "config.json"
-            hist_file = tmp_path / "history.json"
-            log_dir = tmp_path / "logs"
+            p_cfg, p_hist, p_log = self._create_isolated_window(tmp_path)
 
             with (
-                mock.patch.object(storage, "CONFIG_FILE", cfg_file),
-                mock.patch.object(storage, "HISTORY_FILE", hist_file),
-                mock.patch.object(storage, "LOG_DIR", log_dir),
+                p_cfg,
+                p_hist,
+                p_log,
                 mock.patch("screen_mirroring_capture.ui.main_window.MainWindow._probe_url_async"),
                 mock.patch("screen_mirroring_capture.ui.dialogs._get_duration", return_value=(None, "")),
+                mock.patch.object(QApplication, "quit") as mock_quit,
             ):
                 w = MainWindow()
                 w.show()
@@ -179,7 +200,7 @@ class TestMainWindowAndDialogs(unittest.TestCase):
                 self.assertTrue(w._is_wide_layout)
 
                 # Capture a stream URL
-                url = "https://example.com/live/stream.m3u8"
+                url = _test_stream("live/stream.m3u8")
                 w._on_url_captured(url)
                 QCoreApplication.processEvents()
                 self.assertEqual(w._current_url, url)
@@ -214,8 +235,368 @@ class TestMainWindowAndDialogs(unittest.TestCase):
                 d_rec.close()
                 d_player.close()
 
-                # Clean shutdown
-                w._force_quit = True
+                # Clean shutdown must call QApplication.quit()
+                w._quitting = True
+                w.close()
+                QCoreApplication.processEvents()
+                mock_quit.assert_called_once()
+
+    def test_p0_1_start_capture_passes_real_capture_signature(self) -> None:
+        """P0-1: _start_capture passes kwargs matching capture()'s exact signature."""
+        real_sig = inspect.signature(real_capture)
+        recorded_calls: list[dict] = []
+        url_single = _test_stream("single.m3u8")
+        url_cont = _test_stream("continuous.m3u8")
+
+        def fake_capture(**kwargs):
+            # Strict signature binding against real screen_mirroring_capture.capture
+            real_sig.bind(**kwargs)
+            recorded_calls.append(kwargs)
+            if kwargs.get("continuous"):
+                on_url = kwargs.get("on_url")
+                assert callable(on_url)
+                on_url(url_cont)
+                return None
+            return url_single
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            p_cfg, p_hist, p_log = self._create_isolated_window(tmp_path)
+
+            with (
+                p_cfg,
+                p_hist,
+                p_log,
+                mock.patch("screen_mirroring_capture.ui.main_window.capture", side_effect=fake_capture),
+                mock.patch("screen_mirroring_capture.ui.main_window.MainWindow._probe_url_async"),
+                mock.patch("screen_mirroring_capture.ui.main_window.MainWindow._refresh_adapters_data"),
+                mock.patch.object(QApplication, "quit"),
+            ):
+                w = MainWindow()
+                # 1. Single-shot mode with auto bind_ip ("")
+                w._device_name = "TestTV"
+                w._bind_ip = ""
+                w._proto_ports = {"dlna": 19090, "airplay": 17000, "cast": 18009}
+                w._proto_enabled = {"dlna": True, "airplay": True, "cast": False}
+                w._proto_chips["dlna"].set_active(True)
+                w._proto_chips["airplay"].set_active(True)
+                w._proto_chips["cast"].set_active(False)
+                w._continuous_chip.setChecked(False)
+                w._start_capture()
+                assert w._capture_thread is not None
+                w._capture_thread.join(timeout=3.0)
+                QCoreApplication.processEvents()
+
+                self.assertEqual(len(recorded_calls), 1)
+                c1 = recorded_calls[0]
+                self.assertEqual(c1["name"], "TestTV")
+                self.assertEqual(c1["port"], 19090)
+                self.assertEqual(c1["airplay_port"], 17000)
+                self.assertEqual(c1["cast_port"], 18009)
+                self.assertEqual(c1["protocols"], ["dlna", "airplay"])
+                self.assertIsNone(c1["bind_ip"])
+                self.assertFalse(c1["continuous"])
+                self.assertNotIn("on_url", c1)
+                self.assertEqual(w._current_url, url_single)
+
+                # 2. Continuous mode with explicit bind_ip
+                w._continuous_chip.setChecked(True)
+                w._bind_ip = "192.168.1.50"
+                w._start_capture()
+                assert w._capture_thread is not None
+                w._capture_thread.join(timeout=3.0)
+                QCoreApplication.processEvents()
+
+                self.assertEqual(len(recorded_calls), 2)
+                c2 = recorded_calls[1]
+                self.assertEqual(c2["bind_ip"], "192.168.1.50")
+                self.assertTrue(c2["continuous"])
+                self.assertTrue(callable(c2["on_url"]))
+                self.assertEqual(w._current_url, url_cont)
+
+                w._quitting = True
+                w.close()
+                QCoreApplication.processEvents()
+
+    def test_p0_2_recording_progress_size_and_style_reset(self) -> None:
+        """P0-2: _format_size supports int/str; recording parses progress & resets label style."""
+        # Backward-compatible string sizes
+        self.assertEqual(media._format_size("12345kB"), "12.06 MB")
+        self.assertEqual(media._format_size("512kB"), "512 KB")
+        self.assertEqual(media._format_size("2048000kB"), "1.95 GB")
+        # Numeric byte counts
+        self.assertEqual(media._format_size(512), "512 B")
+        self.assertEqual(media._format_size(2048), "2 KB")
+        self.assertEqual(media._format_size(5 * 1024 * 1024), "5.00 MB")
+        self.assertEqual(media._format_size(2 * 1024**3), "2.00 GB")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            out_file = tmp_path / "rec_test.mp4"
+            p_cfg, p_hist, p_log = self._create_isolated_window(tmp_path)
+            worker_done = threading.Event()
+            observed_progress: list[tuple[str, int]] = []
+
+            class FakeProc:
+                def __init__(self):
+                    self.stderr = io.StringIO(
+                        "frame=  120 fps= 30 q=-1.0 size=   2048kB "
+                        "time=00:00:30.00 bitrate= 559.2kbits/s speed=1.00x\n"
+                    )
+                    self.stdin = io.StringIO()
+                    self.returncode = 0
+
+                def wait(self, timeout=None):
+                    out_file.write_bytes(b"x" * 2048)
+                    return 0
+
+            with (
+                p_cfg,
+                p_hist,
+                p_log,
+                mock.patch("screen_mirroring_capture.ui.main_window.subprocess.Popen", return_value=FakeProc()),
+                mock.patch.object(QApplication, "quit"),
+            ):
+                w = MainWindow()
+                # Simulate leftover error style from a previous failed recording
+                w._lbl_rec_info.setStyleSheet("color: #FF0000; font-size: 11px;")
+
+                orig_on_prog = w._on_record_progress
+                orig_on_done = w._on_record_finished
+
+                def spy_prog(info: str, pct: int) -> None:
+                    observed_progress.append((info, pct))
+                    orig_on_prog(info, pct)
+
+                def spy_done(ok: bool, msg: str, out: str) -> None:
+                    orig_on_done(ok, msg, out)
+                    worker_done.set()
+
+                w._bridge.recordProgress.disconnect()
+                w._bridge.recordProgress.connect(spy_prog)
+                w._bridge.recordFinished.disconnect()
+                w._bridge.recordFinished.connect(spy_done)
+
+                w._start_recording(_test_stream("live.m3u8"), str(out_file), duration=60, ffmpeg="ffmpeg")
+                # Style must be reset immediately on start
+                self.assertIn(TEXT_PRIMARY, w._lbl_rec_info.styleSheet())
+                self.assertNotIn("#FF0000", w._lbl_rec_info.styleSheet())
+
+                # Pump Qt events until worker finishes
+                for _ in range(100):
+                    QCoreApplication.processEvents()
+                    if worker_done.wait(timeout=0.02):
+                        break
+                QCoreApplication.processEvents()
+
+                self.assertTrue(worker_done.is_set())
+                self.assertFalse(w._recording)
+                self.assertIsNone(w._record_proc)
+                # Progress parsed time=30s / 60s = 50%, size=2.00 MB, speed=1.00x
+                self.assertTrue(
+                    any(pct == 50 and "2.00 MB" in info and "1.00x" in info for info, pct in observed_progress)
+                )
+                # Completion message formatted 2048 bytes as 2 KB
+                self.assertIn("2 KB", w._lbl_rec_info.text())
+
+                w._quitting = True
+                w.close()
+                QCoreApplication.processEvents()
+
+    def test_p0_3_stream_info_probe_tuple_duration_sec_and_error(self) -> None:
+        """P0-3: _parse_stream_info provides duration_sec, _format_stream_info keeps tuple, UI handles errors."""
+        sample_probe = {
+            "format": {"duration": "125.5", "bit_rate": "2500000", "format_name": "hls"},
+            "streams": [
+                {
+                    "codec_type": "video",
+                    "codec_name": "h264",
+                    "width": 1920,
+                    "height": 1080,
+                    "r_frame_rate": "30/1",
+                },
+                {
+                    "codec_type": "audio",
+                    "codec_name": "aac",
+                    "sample_rate": "48000",
+                    "channels": 2,
+                },
+            ],
+        }
+        parsed = media._parse_stream_info(sample_probe)
+        self.assertAlmostEqual(parsed["duration_sec"], 125.5)
+        self.assertEqual(parsed["duration"], "02:05")
+
+        formatted = media._format_stream_info(parsed)
+        self.assertIsInstance(formatted, tuple)
+        self.assertEqual(len(formatted), 2)
+
+        err_parsed = media._parse_stream_info({"error": "探测超时"})
+        self.assertEqual(err_parsed, {"error": "探测超时"})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            p_cfg, p_hist, p_log = self._create_isolated_window(tmp_path)
+
+            with (
+                p_cfg,
+                p_hist,
+                p_log,
+                mock.patch("screen_mirroring_capture.ui.main_window.MainWindow._probe_url_async"),
+                mock.patch.object(QApplication, "quit"),
+            ):
+                w = MainWindow()
+                url_ok = _test_stream("ok.m3u8")
+                w._on_url_captured(url_ok)
+                w._on_stream_info_ready(url_ok, parsed, w._probe_seq)
+                QCoreApplication.processEvents()
+
+                self.assertIn(url_ok, w._stream_info_cache)
+                meta_text = w._lbl_stream_info.text()
+                self.assertIsInstance(meta_text, str)
+                self.assertIn("1920x1080", meta_text)
+                self.assertIn("02:05", meta_text)
+                self.assertAlmostEqual(w._stream_duration or 0.0, 125.5)
+
+                url_err = _test_stream("fail.m3u8")
+                w._on_url_captured(url_err)
+                w._on_stream_info_ready(url_err, {"error": "探测超时"}, w._probe_seq)
+                QCoreApplication.processEvents()
+
+                self.assertNotIn(url_err, w._stream_info_cache)
+                self.assertIn("探测超时", w._lbl_stream_info.text())
+
+                w._quitting = True
+                w.close()
+                QCoreApplication.processEvents()
+
+    def test_p0_4_single_instance_duplicate_launch_activates_existing(self) -> None:
+        """P0-4: Duplicate launch activates existing instance via request_activate / force_foreground."""
+        # Case 1: request_activate succeeds
+        fake_inst = mock.MagicMock()
+        fake_inst.acquire.return_value = False
+        fake_inst.request_activate.return_value = True
+
+        with (
+            mock.patch("screen_mirroring_capture.ui.main_window.SingleInstance", return_value=fake_inst),
+            mock.patch("screen_mirroring_capture.ui.main_window.find_window") as mock_find,
+            mock.patch("screen_mirroring_capture.ui.main_window.force_foreground") as mock_fg,
+        ):
+            with self.assertRaises(SystemExit) as ctx:
+                run_app()
+            self.assertEqual(ctx.exception.code, EXIT_ALREADY_RUNNING)
+            fake_inst.request_activate.assert_called_once()
+            mock_find.assert_not_called()
+            mock_fg.assert_not_called()
+
+        # Case 2: request_activate fails -> fallback to find_window + force_foreground
+        fake_inst2 = mock.MagicMock()
+        fake_inst2.acquire.return_value = False
+        fake_inst2.request_activate.return_value = False
+
+        with (
+            mock.patch("screen_mirroring_capture.ui.main_window.SingleInstance", return_value=fake_inst2),
+            mock.patch("screen_mirroring_capture.ui.main_window.find_window", return_value=98765) as mock_find,
+            mock.patch("screen_mirroring_capture.ui.main_window.force_foreground") as mock_fg,
+        ):
+            with self.assertRaises(SystemExit) as ctx:
+                run_app()
+            self.assertEqual(ctx.exception.code, EXIT_ALREADY_RUNNING)
+            fake_inst2.request_activate.assert_called_once()
+            mock_find.assert_called_once_with(APP_TITLE)
+            mock_fg.assert_called_once_with(98765)
+
+    def test_p0_5_close_event_recording_confirm_and_race_safety(self) -> None:
+        """P0-5: Closing while recording prompts confirmation, guards _record_proc race, and calls quit."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            p_cfg, p_hist, p_log = self._create_isolated_window(tmp_path)
+
+            with (
+                p_cfg,
+                p_hist,
+                p_log,
+                mock.patch.object(QApplication, "quit") as mock_quit,
+            ):
+                w = MainWindow()
+                w._config["minimize_to_tray"] = False
+                w._recording = True
+
+                # 1. User declines closing during recording -> event ignored, no quit
+                with mock.patch("screen_mirroring_capture.ui.main_window.ask_yes_no", return_value=False) as mock_ask:
+                    ev1 = QCloseEvent()
+                    w.closeEvent(ev1)
+                    self.assertFalse(ev1.isAccepted())
+                    mock_ask.assert_called_once()
+                    mock_quit.assert_not_called()
+
+                # 2. User confirms closing while worker thread concurrently sets _record_proc = None
+                wait_called = False
+
+                class RaceProc:
+                    def __init__(self, win: MainWindow):
+                        self._win = win
+                        self.stdin = self
+
+                    def poll(self):
+                        return None
+
+                    def write(self, _data: str) -> None:
+                        # Simulate worker thread finishing and clearing _record_proc concurrently
+                        self._win._record_proc = None
+
+                    def flush(self) -> None:
+                        pass
+
+                    def wait(self, timeout=None) -> int:
+                        nonlocal wait_called
+                        wait_called = True
+                        return 0
+
+                    def terminate(self) -> None:
+                        pass
+
+                    def kill(self) -> None:
+                        pass
+
+                w._record_proc = RaceProc(w)
+                with mock.patch("screen_mirroring_capture.ui.main_window.ask_yes_no", return_value=True) as mock_ask:
+                    ev2 = QCloseEvent()
+                    w.closeEvent(ev2)
+                    self.assertTrue(ev2.isAccepted())
+                    mock_ask.assert_called_once()
+                    self.assertTrue(wait_called)
+                    mock_quit.assert_called_once()
+
+    def test_p0_6_empty_players_keeps_add_player_button_enabled(self) -> None:
+        """P0-6: '+ 添加播放器' button stays enabled when players dict is empty and no URL captured."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            p_cfg, p_hist, p_log = self._create_isolated_window(tmp_path)
+
+            with (
+                p_cfg,
+                p_hist,
+                p_log,
+                mock.patch.object(QApplication, "quit"),
+            ):
+                w = MainWindow()
+                w._config["players"] = {}
+                w._current_url = ""
+                w._refresh_player_buttons()
+                w._sync_hero_state()
+                QCoreApplication.processEvents()
+
+                add_buttons = [
+                    w._players_layout.itemAt(i).widget()
+                    for i in range(w._players_layout.count())
+                    if isinstance(w._players_layout.itemAt(i).widget(), QPushButton)
+                    and "添加播放器" in w._players_layout.itemAt(i).widget().text()
+                ]
+                self.assertEqual(len(add_buttons), 1)
+                self.assertTrue(add_buttons[0].isEnabled())
+
+                w._quitting = True
                 w.close()
                 QCoreApplication.processEvents()
 
