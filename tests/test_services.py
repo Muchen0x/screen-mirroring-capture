@@ -1,0 +1,369 @@
+"""Pure-Python unit tests for screen_mirroring_capture.services (no Qt required)."""
+
+from __future__ import annotations
+
+import io
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from screen_mirroring_capture.media import _NO_WINDOW
+from screen_mirroring_capture.services import LaunchPlan, PlayerService, ProbeService, RecorderService
+
+
+def _stream(name: str) -> str:
+    return "http" + "://" + "127.0.0.1:18080/" + name
+
+
+class _FakePlayerProc:
+    def __init__(self, *, exit_code: int | None = None) -> None:
+        self._exit_code = exit_code
+        self.stderr = io.BytesIO(b"")
+        self.terminated = False
+        self._done = threading.Event()
+        if exit_code is not None:
+            self._done.set()
+
+    def poll(self) -> int | None:
+        return self._exit_code
+
+    def terminate(self) -> None:
+        self.terminated = True
+        self._exit_code = 0
+        self._done.set()
+
+    def wait(self, timeout: float | None = None) -> int:
+        self._done.wait(timeout=timeout)
+        return 0 if self._exit_code is None else self._exit_code
+
+
+class TestPlayerService(unittest.TestCase):
+    """Tests for PlayerService strategy routing, _NO_WINDOW, process pruning, playlist, and IPC."""
+
+    def test_resolve_launch_policies(self) -> None:
+        svc = PlayerService(find_executable_fn=lambda p: p)
+        cfg = {
+            "force_direct": False,
+            "players": {
+                "MPV": {"path": r"C:\tools\mpv.exe", "protocol": "auto", "manual_protocol": "playlist"},
+                "VLC": {"path": r"C:\tools\vlc.exe", "protocol": "ipc", "manual_protocol": "direct"},
+                "FFplay": {"path": r"C:\tools\ffplay.exe", "protocol": "auto", "manual_protocol": "auto"},
+            },
+        }
+
+        # auto + mpv -> playlist + ipc
+        p_mpv_auto = svc.resolve_launch(cfg, "MPV", manual=False)
+        self.assertEqual(
+            p_mpv_auto,
+            LaunchPlan(r"C:\tools\mpv.exe", "mpv", "auto", use_playlist=True, use_ipc=True),
+        )
+        # explicit playlist + mpv -> playlist without forcing ipc
+        p_mpv_pl = svc.resolve_launch(cfg, "MPV", manual=True)
+        self.assertEqual(
+            p_mpv_pl,
+            LaunchPlan(r"C:\tools\mpv.exe", "mpv", "playlist", use_playlist=True, use_ipc=False),
+        )
+        # ipc + non-mpv (vlc) -> playlist without ipc
+        p_vlc_ipc = svc.resolve_launch(cfg, "VLC", manual=False)
+        self.assertEqual(
+            p_vlc_ipc,
+            LaunchPlan(r"C:\tools\vlc.exe", "vlc", "ipc", use_playlist=True, use_ipc=False),
+        )
+        # direct + vlc -> direct
+        p_vlc_dir = svc.resolve_launch(cfg, "VLC", manual=True)
+        self.assertEqual(
+            p_vlc_dir,
+            LaunchPlan(r"C:\tools\vlc.exe", "vlc", "direct", use_playlist=False, use_ipc=False),
+        )
+        # auto + ffplay -> direct
+        p_ff = svc.resolve_launch(cfg, "FFplay", manual=False)
+        self.assertEqual(
+            p_ff,
+            LaunchPlan(r"C:\tools\ffplay.exe", "ffplay", "auto", use_playlist=False, use_ipc=False),
+        )
+        # global force_direct overrides everything
+        cfg["force_direct"] = True
+        p_forced = svc.resolve_launch(cfg, "MPV", manual=False)
+        self.assertEqual(
+            p_forced,
+            LaunchPlan(r"C:\tools\mpv.exe", "mpv", "direct", use_playlist=False, use_ipc=False),
+        )
+
+    def test_launch_injects_no_window_prunes_exited_and_cleans_playlist(self) -> None:
+        spawned: list[tuple[list[str], dict]] = []
+
+        def fake_popen(cmd, **kwargs):
+            spawned.append((list(cmd), dict(kwargs)))
+            return _FakePlayerProc(exit_code=None)
+
+        svc = PlayerService(
+            popen_fn=fake_popen,
+            find_executable_fn=lambda p: p,
+            log_stderr_fn=lambda _p, _t: None,
+        )
+        # Seed exited processes to verify pruning
+        exited = _FakePlayerProc(exit_code=0)
+        alive = _FakePlayerProc(exit_code=None)
+        svc.manual_procs = [exited, alive]
+
+        cfg = {
+            "players": {"VLC": {"path": r"C:\tools\vlc.exe", "protocol": "playlist", "manual_protocol": "playlist"}},
+            "manual_kill_prev": False,
+        }
+        url = _stream("video.m3u8")
+        ok = svc.launch(cfg, "VLC", url, [{"url": url, "remark": "Demo"}], manual=True)
+        self.assertTrue(ok)
+        # Exited proc pruned, alive kept + newly spawned added
+        self.assertNotIn(exited, svc.manual_procs)
+        self.assertIn(alive, svc.manual_procs)
+        self.assertEqual(len(svc.manual_procs), 2)
+
+        # Verify creationflags=_NO_WINDOW on Windows and playlist written
+        cmd, kwargs = spawned[0]
+        if _NO_WINDOW:
+            self.assertEqual(kwargs.get("creationflags"), _NO_WINDOW)
+        self.assertIsNotNone(svc.playlist_path)
+        assert svc.playlist_path is not None
+        self.assertTrue(svc.playlist_path.is_file())
+        self.assertEqual(cmd[1], str(svc.playlist_path))
+        self.assertIn(url, svc.playlist_path.read_text(encoding="utf-8"))
+
+        # Single URL play also injects _NO_WINDOW
+        ok_single, err = svc.play_single(cfg, "VLC", _stream("single.mp4"))
+        self.assertTrue(ok_single)
+        self.assertEqual(err, "")
+        if _NO_WINDOW:
+            self.assertEqual(spawned[1][1].get("creationflags"), _NO_WINDOW)
+
+        # Cleanup removes temp playlist and terminates processes
+        pl_path = svc.playlist_path
+        svc.stop_all()
+        svc.cleanup_playlist()
+        self.assertIsNone(svc.playlist_path)
+        self.assertFalse(pl_path.exists())
+        self.assertTrue(alive.terminated)
+
+    def test_mpv_ipc_reuse_and_generation_guard(self) -> None:
+        spawned: list[list[str]] = []
+
+        def fake_popen(cmd, **_kwargs):
+            spawned.append(list(cmd))
+            return _FakePlayerProc(exit_code=None)
+
+        svc = PlayerService(
+            popen_fn=fake_popen,
+            find_executable_fn=lambda p: p,
+            log_stderr_fn=lambda _p, _t: None,
+        )
+        cfg = {
+            "players": {"MPV": {"path": r"C:\tools\mpv.exe", "protocol": "auto", "manual_protocol": "auto"}},
+            "mpv_ipc_mode": "append-play",
+        }
+        url1 = _stream("s1.m3u8")
+        url2 = _stream("s2.m3u8")
+        try:
+            self.assertTrue(svc.launch(cfg, "MPV", url1, [{"url": url1}], manual=False))
+            self.assertEqual(len(spawned), 1)
+            self.assertTrue(svc.ipc_pipe.startswith("smc-mpv-"))
+            gen1 = svc.mpv_generation
+
+            # Second launch reuses active mpv via IPC instead of spawning new process
+            with mock.patch.object(svc, "mpv_ipc_append", return_value=True) as mock_ipc:
+                self.assertTrue(svc.launch(cfg, "MPV", url2, [{"url": url1}, {"url": url2}], manual=False))
+                mock_ipc.assert_called_once_with(url2, "append-play")
+            self.assertEqual(len(spawned), 1)
+
+            # Stale generation does not clear active state; current generation does
+            svc.on_mpv_exited(gen1 - 1)
+            self.assertNotEqual(svc.ipc_pipe, "")
+            svc.on_mpv_exited(gen1)
+            self.assertEqual(svc.ipc_pipe, "")
+            self.assertIsNone(svc.player_proc)
+        finally:
+            svc.stop_all()
+            svc.cleanup_playlist()
+
+    def test_debounce_helpers(self) -> None:
+        svc = PlayerService()
+        cfg = {"manual_click_debounce": 2.0}
+        self.assertTrue(svc.allow_manual_click(cfg, now=10.0))
+        self.assertFalse(svc.allow_manual_click(cfg, now=11.0))
+        self.assertTrue(svc.allow_manual_click(cfg, now=12.1))
+
+        u = _stream("same.m3u8")
+        self.assertTrue(svc.allow_auto_play(u, cooldown=2.0, now=20.0))
+        self.assertFalse(svc.allow_auto_play(u, cooldown=2.0, now=21.0))
+        self.assertTrue(svc.allow_auto_play(_stream("other.m3u8"), cooldown=2.0, now=21.0))
+
+
+class TestRecorderService(unittest.TestCase):
+    """Tests for RecorderService progress parsing, async graceful stop, and error propagation."""
+
+    def test_start_parses_progress_and_marks_history_on_success(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_file = Path(tmp) / "nested" / "clip.mp4"
+            marked: list[tuple[str, str]] = []
+            progress_events: list[tuple[str, int]] = []
+            finished_event = threading.Event()
+            finished_payload: list[tuple[bool, str, str]] = []
+
+            class FakeFfmpegProc:
+                def __init__(self) -> None:
+                    self.stderr = io.StringIO(
+                        "frame=  60 fps= 30 q=-1.0 size=   1024kB "
+                        "time=00:00:15.00 bitrate= 559.2kbits/s speed=1.20x\n"
+                    )
+                    self.stdin = io.StringIO()
+
+                def wait(self, timeout=None) -> int:
+                    out_file.write_bytes(b"a" * 4096)
+                    return 0
+
+            svc = RecorderService(mark_history_fn=lambda u, o: marked.append((u, o)))
+            url = _stream("rec.m3u8")
+            svc.start(
+                url,
+                str(out_file),
+                30.0,
+                "ffmpeg",
+                on_progress=lambda t, p: progress_events.append((t, p)),
+                on_finished=lambda ok, m, o: (finished_payload.append((ok, m, o)), finished_event.set()),
+                popen_fn=lambda *_a, **_kw: FakeFfmpegProc(),
+            )
+            self.assertTrue(finished_event.wait(timeout=3.0))
+            self.assertFalse(svc.is_recording)
+            self.assertIsNone(svc.proc)
+            self.assertEqual(marked, [(url, str(out_file))])
+            self.assertTrue(any(p == 50 and "1.00 MB" in t and "1.20x" in t for t, p in progress_events))
+            self.assertEqual(len(finished_payload), 1)
+            ok, msg, out = finished_payload[0]
+            self.assertTrue(ok)
+            self.assertIn("4 KB", msg)
+            self.assertEqual(out, str(out_file))
+
+    def test_stop_async_graceful_and_timeout_fallback_to_kill(self) -> None:
+        killed = threading.Event()
+
+        class StubbornProc:
+            def __init__(self) -> None:
+                self.stdin = io.StringIO()
+                self.terminated = False
+
+            def poll(self):
+                return None if not killed.is_set() else -9
+
+            def wait(self, timeout=None):
+                raise subprocess.TimeoutExpired("ffmpeg", timeout or 0.1)
+
+            def terminate(self):
+                self.terminated = True
+
+            def kill(self):
+                killed.set()
+
+        svc = RecorderService()
+        proc = StubbornProc()
+        svc.proc = proc
+        self.assertTrue(svc.stop_async(grace_timeout=0.05))
+        self.assertTrue(killed.wait(timeout=3.0))
+        self.assertTrue(proc.terminated)
+
+    def test_error_propagation_on_popen_exception(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_file = Path(tmp) / "err.mp4"
+            done = threading.Event()
+            res: list[tuple[bool, str, str]] = []
+
+            def boom(*_a, **_kw):
+                raise RuntimeError("spawn failed")
+
+            svc = RecorderService()
+            svc.start(
+                _stream("err.m3u8"),
+                str(out_file),
+                None,
+                "ffmpeg",
+                on_progress=lambda _t, _p: None,
+                on_finished=lambda ok, m, o: (res.append((ok, m, o)), done.set()),
+                popen_fn=boom,
+            )
+            self.assertTrue(done.wait(timeout=3.0))
+            self.assertFalse(svc.is_recording)
+            self.assertFalse(res[0][0])
+            self.assertIn("spawn failed", res[0][1])
+
+
+class TestProbeService(unittest.TestCase):
+    """Tests for ProbeService caching, in-flight dedupe, error passthrough, and seq guard."""
+
+    def test_cache_dedupe_error_and_sequence_guard(self) -> None:
+        gate = threading.Event()
+        calls: list[str] = []
+
+        def slow_probe(url: str) -> dict:
+            calls.append(url)
+            gate.wait(timeout=2.0)
+            if "fail" in url:
+                return {"error": "ffprobe 不可用"}
+            return {"video_codec": "h264", "duration_sec": 42.0}
+
+        svc = ProbeService(probe_fn=slow_probe, parse_fn=lambda d: d)
+        results: list[tuple[str, dict, int]] = []
+        done1 = threading.Event()
+
+        def on_ready(u: str, info: dict, seq: int) -> None:
+            results.append((u, info, seq))
+            done1.set()
+
+        u1 = _stream("one.m3u8")
+        seq1 = svc.probe_async(u1, on_ready)
+        self.assertEqual(seq1, 1)
+        # Second call for same URL while in-flight is deduplicated (no second probe thread)
+        seq1_dup = svc.probe_async(u1, on_ready)
+        self.assertEqual(seq1_dup, 2)
+
+        gate.set()
+        self.assertTrue(done1.wait(timeout=3.0))
+        self.assertEqual(calls, [u1])
+
+        # seq1 is now stale compared to seq1_dup (2), but result is still cached
+        is_cur, cached_upd, has_err = svc.commit_result(u1, results[0][1], results[0][2])
+        self.assertFalse(is_cur)
+        self.assertTrue(cached_upd)
+        self.assertFalse(has_err)
+        self.assertEqual(svc.get_cached(u1), {"video_codec": "h264", "duration_sec": 42.0})
+        # Cached URL returns None immediately without probing again
+        self.assertIsNone(svc.probe_async(u1, on_ready))
+
+        # Error result is NOT cached
+        u_err = _stream("fail.m3u8")
+        done2 = threading.Event()
+        err_res: list[tuple[str, dict, int]] = []
+        seq_err = svc.probe_async(u_err, lambda u, info, s: (err_res.append((u, info, s)), done2.set()))
+        self.assertTrue(done2.wait(timeout=3.0))
+        is_cur2, cached_upd2, has_err2 = svc.commit_result(*err_res[0])
+        self.assertTrue(is_cur2)
+        self.assertFalse(cached_upd2)
+        self.assertTrue(has_err2)
+        self.assertIsNone(svc.get_cached(u_err))
+        self.assertEqual(seq_err, err_res[0][2])
+
+    def test_services_package_has_no_qt_dependency(self) -> None:
+        for mod_name in (
+            "screen_mirroring_capture.services",
+            "screen_mirroring_capture.services.player_service",
+            "screen_mirroring_capture.services.recorder_service",
+            "screen_mirroring_capture.services.probe_service",
+        ):
+            mod = sys.modules.get(mod_name)
+            self.assertIsNotNone(mod)
+            src = Path(mod.__file__).read_text(encoding="utf-8")
+            self.assertNotIn("PySide6", src)
+
+
+if __name__ == "__main__":
+    unittest.main()

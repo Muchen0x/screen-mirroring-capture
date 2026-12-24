@@ -2,19 +2,14 @@
 
 from __future__ import annotations
 
-import faulthandler
-import json
 import logging
 import os
 import subprocess
 import sys
-import tempfile
 import threading
 import time
-from collections import deque
 from datetime import datetime
 from pathlib import Path
-from typing import Callable
 
 from PySide6.QtCore import QObject, QPoint, QPointF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QAction
@@ -34,20 +29,9 @@ from PySide6.QtWidgets import (
 )
 
 from .. import PROTOCOLS, capture
-from ..media import (
-    _NO_WINDOW,
-    _build_record_cmd,
-    _format_duration,
-    _format_size,
-    _format_stream_info,
-    _get_stream_info,
-    _log_stderr,
-    _make_playlist_item,
-    _parse_ffmpeg_progress,
-    _parse_stream_info,
-    _parse_time_to_seconds,
-)
+from ..media import _format_stream_info, _make_playlist_item
 from ..net import get_lan_ip, list_adapters
+from ..services import PlayerService, ProbeService, RecorderService
 from ..single_instance import (
     EXIT_ALREADY_RUNNING,
     SingleInstance,
@@ -57,21 +41,15 @@ from ..single_instance import (
 from ..storage import (
     IPC_MODE_QUEUE,
     IPC_MODE_REPLACE,
-    LOG_DIR,
     _DEFAULT_PORTS,
     _HISTORY_LOCK,
     _META_FIELDS,
     _add_history_record,
     _cleanup_stale_files,
-    _find_player_executable,
     _find_tool,
     _get_ipc_mode,
-    _get_player_manual_protocol,
-    _get_player_path,
-    _get_player_protocol,
     _load_config,
     _load_history,
-    _mark_history_record,
     _merge_session_to_history,
     _parse_port,
     _save_config,
@@ -115,7 +93,6 @@ from .theme import (
 APP_TITLE = "投屏捕获 · screen-mirroring-capture"
 log = logging.getLogger(__name__)
 
-_PLAYLIST_STEMS = ("vlc", "mpv", "mpc-hc", "mpc-hc64", "mpc-be", "mpc-be64", "potplayer", "potplayermini64")
 _WIDE_THRESHOLD = 820
 
 
@@ -154,35 +131,24 @@ class MainWindow(FramelessWindow):
 
         self._config: dict = _load_config()
         self._running = False
-        self._recording = False
-        self._record_stop_requested = False
         self._closing = False
         self._quitting = False
         self._start_error = ""
 
         self._stop_event = threading.Event()
         self._capture_thread: threading.Thread | None = None
-        self._record_proc: subprocess.Popen | None = None
-        self._last_recorded_path: str = ""
-        self._player_proc: subprocess.Popen | None = None
-        self._manual_player_procs: list[subprocess.Popen] = []
-        self._mpv_generation = 0
-        self._ipc_pipe = ""
-        self._last_manual_click_time = 0.0
-        self._auto_play_last_url = ""
-        self._auto_play_last_ts = 0.0
+
+        self._player_service = PlayerService(on_mpv_exited=lambda gen: self._bridge.mpvExited.emit(gen))
+        self._recorder_service = RecorderService()
+        self._probe_service = ProbeService()
 
         self._current_url = ""
         self._current_remark = ""
         self._selected_uid = ""
         self._next_queue_uid = 0
         self._stream_duration: float | None = None
-        self._stream_info_cache: dict[str, dict] = {}
-        self._probe_pending: set[str] = set()
-        self._probe_seq = 0
         self._capture_count = 0
 
-        self._playlist_path: Path | None = None
         self._playlist_urls: list[dict] = []
         self._history_records: list[dict] = _load_history()
 
@@ -1050,35 +1016,46 @@ class MainWindow(FramelessWindow):
             if w is not None:
                 w.setEnabled(True if w.property("always_enabled") else can_play)
 
+    @property
+    def _stream_info_cache(self) -> dict[str, dict]:
+        return self._probe_service.cache
+
+    @property
+    def _probe_seq(self) -> int:
+        return self._probe_service.seq
+
+    @property
+    def _recording(self) -> bool:
+        return self._recorder_service.is_recording
+
+    @_recording.setter
+    def _recording(self, value: bool) -> None:
+        self._recorder_service.is_recording = value
+
+    @property
+    def _record_proc(self) -> subprocess.Popen | None:
+        return self._recorder_service.proc
+
+    @_record_proc.setter
+    def _record_proc(self, value: subprocess.Popen | None) -> None:
+        self._recorder_service.proc = value
+
     def _probe_url_async(self, url: str) -> None:
         if not url:
             return
-        if url in self._stream_info_cache:
-            info = self._stream_info_cache[url]
-            self._stream_duration = info.get("duration_sec")
+        cached = self._probe_service.get_cached(url)
+        if cached is not None:
+            self._stream_duration = cached.get("duration_sec")
             self._sync_hero_state()
             return
-        self._probe_seq += 1
-        seq = self._probe_seq
-        if url in self._probe_pending:
-            return
-        self._probe_pending.add(url)
-
-        def worker() -> None:
-            try:
-                raw = _get_stream_info(url)
-                parsed = _parse_stream_info(raw) if raw else {}
-            except Exception:
-                parsed = {}
-            self._bridge.streamInfoReady.emit(url, parsed, seq)
-
-        threading.Thread(target=worker, daemon=True).start()
+        self._probe_service.probe_async(
+            url,
+            lambda u, info, seq: self._bridge.streamInfoReady.emit(u, info, seq),
+        )
 
     def _on_stream_info_ready(self, url: str, info: dict, seq: int) -> None:
-        self._probe_pending.discard(url)
-        has_error = isinstance(info, dict) and "error" in info
-        if info and not has_error:
-            self._stream_info_cache[url] = info
+        is_current, cached_updated, has_error = self._probe_service.commit_result(url, info, seq)
+        if cached_updated:
             # Sync metadata into playlist and history
             for entry in self._playlist_urls:
                 if entry.get("url") == url:
@@ -1100,7 +1077,7 @@ class MainWindow(FramelessWindow):
                     self._history_records = records
             self._refresh_stream_list()
 
-        if seq == self._probe_seq and url == self._current_url:
+        if is_current and url == self._current_url:
             if has_error:
                 self._stream_duration = None
                 self._lbl_stream_info.setText(_format_stream_summary(info))
@@ -1309,11 +1286,8 @@ class MainWindow(FramelessWindow):
             self._toast.show_message(f"自动播放已开启（{target or '请先添加播放器'}）")
 
     def _on_player_btn_click(self, player_name: str) -> None:
-        now = time.monotonic()
-        debounce = float(self._config.get("manual_click_debounce", 2.0))
-        if now - self._last_manual_click_time < debounce:
+        if not self._player_service.allow_manual_click(self._config):
             return
-        self._last_manual_click_time = now
         url = self._current_url or (self._playlist_urls[0]["url"] if self._playlist_urls else "")
         if not url:
             return
@@ -1321,11 +1295,8 @@ class MainWindow(FramelessWindow):
             show_notice(self, "启动失败", f"未能启动播放器 {player_name}，请检查路径配置", kind="error")
 
     def _try_auto_play(self, url: str) -> None:
-        now = time.monotonic()
-        if url == self._auto_play_last_url and now - self._auto_play_last_ts < 2.0:
+        if not self._player_service.allow_auto_play(url):
             return
-        self._auto_play_last_url = url
-        self._auto_play_last_ts = now
         player = self._config.get("auto_play_player", "")
         if not player:
             players = list(self._config.get("players", {}).keys())
@@ -1333,149 +1304,29 @@ class MainWindow(FramelessWindow):
         if player:
             self._launch_player(player, url, manual=False)
 
-    def _resolve_player_launch(self, player_name: str, *, manual: bool) -> tuple[str, str, bool] | None:
-        entry = self._config.get("players", {}).get(player_name)
-        if not entry:
-            return None
-        path_or_cmd = _get_player_path(entry)
-        protocol = _get_player_manual_protocol(entry) if manual else _get_player_protocol(entry)
-        if self._config.get("force_direct", False):
-            protocol = "direct"
-        player_path = _find_player_executable(path_or_cmd)
-        if not player_path:
-            return None
-        stem = Path(player_path).stem.lower()
-        if protocol == "auto":
-            is_playlist = any(k in stem for k in _PLAYLIST_STEMS)
-        elif protocol in ("playlist", "ipc"):
-            is_playlist = True
-        else:
-            is_playlist = False
-        return player_path, stem, is_playlist
-
     def _launch_player(self, player_name: str, url: str, *, manual: bool) -> bool:
-        resolved = self._resolve_player_launch(player_name, manual=manual)
-        if not resolved:
-            return False
-        player_path, stem, is_playlist = resolved
-
         if not (self._config.get("auto_dedupe", False) and any(i["url"] == url for i in self._playlist_urls)):
             self._append_to_playlist(url)
             self._refresh_stream_list()
-
-        # mpv IPC reuse
-        if is_playlist and "mpv" in stem and self._ipc_pipe and self._player_proc and self._player_proc.poll() is None:
-            self._write_playlist()
-            if self._mpv_ipc_append(url, _get_ipc_mode(self._config)):
-                return True
-
-        if manual and not (is_playlist and "mpv" in stem) and self._config.get("manual_kill_prev", False):
-            self._stop_player()
-        elif (not manual) or (is_playlist and "mpv" in stem):
-            if self._player_proc and self._player_proc.poll() is None:
-                self._stop_player()
-
-        try:
-            tag = "手动" if manual else "自动"
-            if is_playlist:
-                self._write_playlist()
-                if "mpv" in stem:
-                    self._ipc_pipe = f"smc-mpv-{os.getpid()}"
-                    cmd = [
-                        player_path,
-                        fr"--input-ipc-server=\\.\pipe\{self._ipc_pipe}",
-                        "--idle=yes",
-                        "--keep-open=yes",
-                        str(self._playlist_path),
-                    ]
-                    self._player_proc = self._spawn_mpv(cmd, f"{tag} {player_name}")
-                else:
-                    cmd = [player_path, str(self._playlist_path)]
-                    if "ffplay" in stem:
-                        cmd.insert(1, "-nostats")
-                    proc = subprocess.Popen(cmd, stderr=subprocess.PIPE)
-                    _log_stderr(proc, f"[{tag} {player_name}] ")
-                    if manual:
-                        self._manual_player_procs.append(proc)
-                    else:
-                        self._player_proc = proc
-            else:
-                cmd = [player_path, url]
-                if "ffplay" in stem:
-                    cmd.insert(1, "-nostats")
-                proc = subprocess.Popen(cmd, stderr=subprocess.PIPE)
-                _log_stderr(proc, f"[{tag} {player_name}] ")
-                if manual:
-                    self._manual_player_procs.append(proc)
-                else:
-                    self._player_proc = proc
-            log.info("%s播放 %s: %s", tag, player_name, url)
-            return True
-        except Exception as exc:
-            log.error("启动播放器失败: %s", exc)
-            return False
+        return self._player_service.launch(
+            self._config,
+            player_name,
+            url,
+            self._playlist_urls,
+            manual=manual,
+        )
 
     def _play_single_url(self, player_name: str, url: str) -> bool:
-        entry = self._config.get("players", {}).get(player_name)
-        if not entry:
-            return False
-        player_path = _find_player_executable(_get_player_path(entry))
-        if not player_path:
+        ok, reason = self._player_service.play_single(self._config, player_name, url)
+        if not ok and reason == "executable_not_found":
             show_notice(self, "提示", f"未找到播放器 {player_name}，请检查路径")
-            return False
-        try:
-            cmd = [player_path, url]
-            if "ffplay" in Path(player_path).stem.lower():
-                cmd.insert(1, "-nostats")
-            proc = subprocess.Popen(cmd, stderr=subprocess.PIPE)
-            _log_stderr(proc, f"[单次 {player_name}] ")
-            self._manual_player_procs.append(proc)
-            return True
-        except Exception as exc:
-            log.error("单次播放失败: %s", exc)
-            return False
-
-    def _spawn_mpv(self, cmd: list[str], name: str) -> subprocess.Popen:
-        self._mpv_generation += 1
-        gen = self._mpv_generation
-        proc = subprocess.Popen(cmd, stderr=subprocess.PIPE)
-        _log_stderr(proc, f"[{name}] ")
-
-        def watch() -> None:
-            proc.wait()
-            self._bridge.mpvExited.emit(gen)
-
-        threading.Thread(target=watch, daemon=True).start()
-        return proc
+        return ok
 
     def _on_mpv_exited(self, gen: int) -> None:
-        if gen == self._mpv_generation:
-            self._ipc_pipe = ""
-            self._player_proc = None
-
-    def _mpv_ipc_append(self, url: str, mode: str) -> bool:
-        if sys.platform != "win32" or not self._ipc_pipe:
-            return False
-        pipe_path = fr"\\.\pipe\{self._ipc_pipe}"
-        payload = json.dumps({"command": ["loadfile", url, mode]}, ensure_ascii=False).encode("utf-8") + b"\n"
-        try:
-            with open(pipe_path, "r+b", buffering=0) as fh:
-                fh.write(payload)
-                fh.flush()
-            return True
-        except Exception:
-            return False
+        self._player_service.on_mpv_exited(gen)
 
     def _stop_player(self) -> None:
-        for proc in [self._player_proc, *self._manual_player_procs]:
-            if proc is not None and proc.poll() is None:
-                try:
-                    proc.terminate()
-                except Exception:
-                    pass
-        self._player_proc = None
-        self._manual_player_procs.clear()
-        self._ipc_pipe = ""
+        self._player_service.stop_all()
 
     def _append_to_playlist(self, url: str, remark: str = "") -> dict | None:
         if not url:
@@ -1488,21 +1339,7 @@ class MainWindow(FramelessWindow):
         return item
 
     def _write_playlist(self) -> None:
-        if not self._playlist_urls:
-            return
-        if self._playlist_path is None:
-            fd, name = tempfile.mkstemp(prefix="smc_playlist_", suffix=".m3u")
-            os.close(fd)
-            self._playlist_path = Path(name)
-        lines = ["#EXTM3U"]
-        for entry in self._playlist_urls:
-            title = entry.get("remark") or entry.get("url", "")
-            lines.append(f"#EXTINF:-1,{title}")
-            lines.append(entry["url"])
-        try:
-            self._playlist_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        except OSError:
-            pass
+        self._player_service.write_playlist(self._playlist_urls)
 
     # ── Recording ────────────────────────────────────────────
 
@@ -1520,15 +1357,6 @@ class MainWindow(FramelessWindow):
             self._start_recording(rec_url, output, duration, ffmpeg)
 
     def _start_recording(self, url: str, output: str, duration: float | None, ffmpeg: str) -> None:
-        try:
-            Path(output).parent.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
-            show_notice(self, "录制失败", f"无法创建输出目录：{exc}", kind="error")
-            return
-
-        self._recording = True
-        self._record_stop_requested = False
-        self._last_recorded_path = output
         self._btn_record.setEnabled(False)
         self._btn_open_rec_dir.setVisible(False)
         self._btn_stop_rec.setVisible(True)
@@ -1538,65 +1366,20 @@ class MainWindow(FramelessWindow):
         self._lbl_rec_info.setText(f"正在录制 → {Path(output).name}")
         self._rec_strip.setVisible(True)
 
-        cmd = _build_record_cmd(ffmpeg, url, output, duration)
-        log.info("开始录制: %s", " ".join(cmd))
-
-        def worker() -> None:
-            stderr_tail: deque[str] = deque(maxlen=200)
-            try:
-                proc = subprocess.Popen(
-                    cmd,
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    creationflags=_NO_WINDOW,
-                )
-                self._record_proc = proc
-                assert proc.stderr is not None
-                for raw in proc.stderr:
-                    line = raw.strip()
-                    if not line:
-                        continue
-                    stderr_tail.append(line)
-                    prog = _parse_ffmpeg_progress(line)
-                    if prog:
-                        time_str = prog.get("time", "")
-                        sec = _parse_time_to_seconds(time_str) if time_str else 0.0
-                        size_raw = prog.get("size", "")
-                        speed = prog.get("speed", "")
-                        parts: list[str] = []
-                        if sec > 0:
-                            parts.append(_format_duration(sec))
-                        elif time_str:
-                            parts.append(time_str)
-                        if size_raw:
-                            parts.append(_format_size(size_raw))
-                        if speed:
-                            parts.append(speed)
-                        pct = -1
-                        if duration and duration > 0 and sec > 0:
-                            pct = max(0, min(100, int(sec / duration * 100)))
-                            parts.append(f"{pct}%")
-                        if parts:
-                            self._bridge.recordProgress.emit("录制中 · " + " · ".join(parts), pct)
-                rc = proc.wait()
-                self._record_proc = None
-                ok = rc == 0 or (self._record_stop_requested and rc in (0, 255))
-                if ok and Path(output).is_file():
-                    _mark_history_record(url, output)
-                    sz = _format_size(Path(output).stat().st_size)
-                    self._bridge.recordFinished.emit(True, f"录制完成 · {Path(output).name} ({sz})", output)
-                else:
-                    tail = stderr_tail[-1] if stderr_tail else f"exit={rc}"
-                    self._bridge.recordFinished.emit(False, f"录制失败：{tail}", output)
-            except Exception as exc:
-                self._record_proc = None
-                self._bridge.recordFinished.emit(False, f"录制异常：{exc}", output)
-
-        threading.Thread(target=worker, daemon=True).start()
+        try:
+            self._recorder_service.start(
+                url,
+                output,
+                duration,
+                ffmpeg,
+                on_progress=lambda text, pct: self._bridge.recordProgress.emit(text, pct),
+                on_finished=lambda ok, msg, out: self._bridge.recordFinished.emit(ok, msg, out),
+                popen_fn=subprocess.Popen,
+            )
+        except OSError as exc:
+            self._btn_record.setEnabled(bool(self._current_url))
+            self._rec_strip.setVisible(False)
+            show_notice(self, "录制失败", f"无法创建输出目录：{exc}", kind="error")
 
     def _on_record_progress(self, text: str, pct: int) -> None:
         self._lbl_rec_info.setText(text)
@@ -1605,7 +1388,6 @@ class MainWindow(FramelessWindow):
             self._rec_progress.setValue(pct)
 
     def _on_record_finished(self, ok: bool, msg: str, _output: str) -> None:
-        self._recording = False
         self._btn_stop_rec.setVisible(False)
         self._btn_open_rec_dir.setVisible(ok)
         self._rec_progress.setRange(0, 100)
@@ -1618,26 +1400,14 @@ class MainWindow(FramelessWindow):
         self._toast.show_message("录制已完成" if ok else "录制失败")
 
     def _stop_recording(self) -> None:
-        proc = self._record_proc
-        if proc is None or proc.poll() is not None:
-            return
-        self._record_stop_requested = True
-        self._lbl_rec_info.setText("正在停止录制并封装文件…")
-        try:
-            if proc.stdin:
-                proc.stdin.write("q\n")
-                proc.stdin.flush()
-                proc.stdin.close()
-        except Exception:
-            try:
-                proc.terminate()
-            except Exception:
-                pass
+        if self._recorder_service.stop_async():
+            self._lbl_rec_info.setText("正在停止录制并封装文件…")
 
     def _open_recorded_folder(self) -> None:
-        if not self._last_recorded_path:
+        last_path = self._recorder_service.last_output_path
+        if not last_path:
             return
-        p = Path(self._last_recorded_path)
+        p = Path(last_path)
         if sys.platform == "win32" and p.exists():
             subprocess.Popen(["explorer", "/select,", str(p)])
         elif p.parent.is_dir():
@@ -1674,23 +1444,8 @@ class MainWindow(FramelessWindow):
         if self._capture_thread and self._capture_thread.is_alive():
             self._capture_thread.join(timeout=1.5)
 
-        proc = self._record_proc
-        if proc is not None and proc.poll() is None:
-            self._stop_recording()
-            try:
-                proc.wait(timeout=1.5)
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
-
-        if self._playlist_path is not None:
-            try:
-                self._playlist_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            self._playlist_path = None
+        self._recorder_service.stop_and_wait(timeout=1.5)
+        self._player_service.cleanup_playlist()
 
         if self._log_handler is not None:
             logging.getLogger().removeHandler(self._log_handler)
