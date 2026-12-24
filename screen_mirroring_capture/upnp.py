@@ -250,13 +250,14 @@ class UPnPHandler(BaseHTTPRequestHandler):
             return
 
         is_new = False
-        with UPnPHandler._subscribers_lock:
-            _prune_subscribers_locked()
-            existing = UPnPHandler._subscribers.get(sid) if sid else None
+        cls = type(self)
+        with cls._subscribers_lock:
+            _prune_subscribers_locked(cls._subscribers)
+            existing = cls._subscribers.get(sid) if sid else None
             if existing is not None:
                 # Re-SUBSCRIBE with the same SID renews the lease.
                 callback_url = callback_url or existing[0]
-                UPnPHandler._subscribers[sid] = (
+                cls._subscribers[sid] = (
                     callback_url,
                     time.monotonic() + ttl,
                 )
@@ -264,15 +265,15 @@ class UPnPHandler(BaseHTTPRequestHandler):
                 if not callback_url:
                     self._refuse(412, "Unknown SID")
                     return
-                if len(UPnPHandler._subscribers) >= _MAX_SUBSCRIBERS:
+                if len(cls._subscribers) >= _MAX_SUBSCRIBERS:
                     oldest = min(
-                        UPnPHandler._subscribers,
-                        key=lambda k: UPnPHandler._subscribers[k][1],
+                        cls._subscribers,
+                        key=lambda k: cls._subscribers[k][1],
                     )
-                    UPnPHandler._subscribers.pop(oldest, None)
+                    cls._subscribers.pop(oldest, None)
                     log.debug("SUBSCRIBE: evicted oldest subscriber %s", oldest)
                 sid = f"uuid:{uuid.uuid4()}"
-                UPnPHandler._subscribers[sid] = (
+                cls._subscribers[sid] = (
                     callback_url,
                     time.monotonic() + ttl,
                 )
@@ -295,9 +296,10 @@ class UPnPHandler(BaseHTTPRequestHandler):
 
     def do_UNSUBSCRIBE(self):
         sid = self.headers.get("SID", "")
-        with UPnPHandler._subscribers_lock:
-            _prune_subscribers_locked()
-            UPnPHandler._subscribers.pop(sid, None)
+        cls = type(self)
+        with cls._subscribers_lock:
+            _prune_subscribers_locked(cls._subscribers)
+            cls._subscribers.pop(sid, None)
         self.send_response(200)
         self.send_header("Content-Length", "0")
         self.end_headers()
@@ -311,25 +313,24 @@ class UPnPHandler(BaseHTTPRequestHandler):
         )
         if m and self.on_url:
             url = html.unescape(m.group(1).strip())
-            UPnPHandler._captured = True
+            cls = type(self)
+            cls._captured = True
             self.on_url(url)
 
             # Notify subscribers that a URI was set (stopped state)
             def _delayed_stop():
-                import time
-
                 time.sleep(1)
-                self._notify_stopped()
+                cls._notify_stopped()
 
             threading.Thread(target=_delayed_stop, daemon=True).start()
         self._xml(200, descriptors.soap_response("SetAVTransportURI", "AVTransport"))
 
-    @staticmethod
-    def _notify_stopped() -> None:
+    @classmethod
+    def _notify_stopped(cls) -> None:
         """Send LastChange STOPPED event to all AVTransport subscribers."""
-        with UPnPHandler._subscribers_lock:
-            _prune_subscribers_locked()
-            subs = dict(UPnPHandler._subscribers)
+        with cls._subscribers_lock:
+            _prune_subscribers_locked(cls._subscribers)
+            subs = dict(cls._subscribers)
         for sid, (url, _expiry) in subs.items():
             threading.Thread(
                 target=_send_notify,
@@ -349,11 +350,35 @@ class UPnPHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
-def _prune_subscribers_locked() -> None:
+def make_upnp_handler(
+    *,
+    device_uuid: str,
+    friendly_name: str,
+    on_url: Callable[[str], None] | None,
+    on_play: Callable[[], None] | None = None,
+) -> type[UPnPHandler]:
+    """Build an isolated UPnPHandler subclass so concurrent runs never share state."""
+    return type(
+        "BoundUPnPHandler",
+        (UPnPHandler,),
+        {
+            "device_uuid": device_uuid,
+            "friendly_name": friendly_name,
+            "on_url": staticmethod(on_url) if on_url is not None else None,
+            "on_play": staticmethod(on_play) if on_play is not None else None,
+            "_captured": False,
+            "_subscribers": {},
+            "_subscribers_lock": threading.Lock(),
+        },
+    )
+
+
+def _prune_subscribers_locked(
+    subscribers: dict[str, tuple[str, float]] | None = None,
+) -> None:
     """Drop expired subscriptions.  Caller must hold ``_subscribers_lock``."""
+    target = UPnPHandler._subscribers if subscribers is None else subscribers
     now = time.monotonic()
-    expired = [
-        sid for sid, (_url, expiry) in UPnPHandler._subscribers.items() if expiry <= now
-    ]
+    expired = [sid for sid, (_url, expiry) in target.items() if expiry <= now]
     for sid in expired:
-        del UPnPHandler._subscribers[sid]
+        del target[sid]

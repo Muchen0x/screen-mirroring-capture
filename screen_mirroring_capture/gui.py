@@ -462,11 +462,28 @@ def _load_config() -> dict:
     return config
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Atomically write UTF-8 text via a same-directory temp file and os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
 def _save_config(config: dict) -> None:
     """Save configuration to file."""
     try:
-        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-        CONFIG_FILE.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
+        _atomic_write_text(CONFIG_FILE, json.dumps(config, ensure_ascii=False, indent=2))
     except Exception:
         log.debug("Failed to save config", exc_info=True)
 
@@ -484,10 +501,9 @@ def _load_history() -> list:
 def _save_history(records: list) -> None:
     """Save capture history to file."""
     try:
-        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-        HISTORY_FILE.write_text(
+        _atomic_write_text(
+            HISTORY_FILE,
             json.dumps({"records": records}, ensure_ascii=False, indent=2),
-            encoding="utf-8",
         )
     except Exception:
         log.debug("Failed to save history", exc_info=True)
@@ -2940,6 +2956,7 @@ class App(tk.Tk):
         # url -> parsed stream info; filled by ffprobe outside the UI thread.
         self._stream_info_cache: dict[str, dict] = {}
         self._probe_pending: set[str] = set()
+        self._probe_seq: int = 0
         self._last_player_name: str = ""
         self._ipc_pipe: str = ""
         self._last_manual_click_time: float = 0.0
@@ -3040,10 +3057,49 @@ class App(tk.Tk):
                 except tk.TclError:
                     pass
         self._drain_job = None
+
+        # Signal active capture receivers to stop and send mDNS goodbye packets.
+        self._stop_event.set()
+        cap_thread = self._capture_thread
+        if cap_thread is not None and cap_thread.is_alive():
+            try:
+                cap_thread.join(timeout=1.5)
+            except Exception:
+                pass
+        self._capture_thread = None
+
+        # Stop any active ffmpeg recording so no orphaned process keeps writing.
+        rec_proc = self._record_proc
+        if rec_proc is not None and rec_proc.poll() is None:
+            try:
+                if rec_proc.stdin:
+                    rec_proc.stdin.write("q\n")
+                    rec_proc.stdin.flush()
+                    rec_proc.stdin.close()
+                rec_proc.wait(timeout=1.5)
+            except Exception:
+                try:
+                    rec_proc.terminate()
+                    rec_proc.wait(timeout=1.0)
+                except Exception:
+                    try:
+                        rec_proc.kill()
+                    except Exception:
+                        pass
+            self._record_proc = None
+
+        if self._playlist_path is not None:
+            try:
+                self._playlist_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            self._playlist_path = None
+
         try:
             faulthandler.cancel_dump_traceback_later()
         except Exception:
             pass
+        _close_crash_dumps()
         try:
             self._prune_player_procs()
         except Exception:
@@ -3564,13 +3620,14 @@ class App(tk.Tk):
             # change would leave every start binding a dead IP.
             bind_ip = get_lan_ip()
             log.info("自动检测网卡，本次绑定 %s", bind_ip)
-        threading.Thread(
+        self._capture_thread = threading.Thread(
             target=self._capture_thread_fn,
             args=(self._config["device_name"], ports, protos, bind_ip, audio_output),
             # Read the Tk variable on this (UI) thread: the worker must not touch Tk.
             kwargs={"continuous": self._continuous_var.get()},
             daemon=True,
-        ).start()
+        )
+        self._capture_thread.start()
 
     def _stop(self) -> None:
         # Calling this twice is harmless (the event is just re-set): the button
@@ -4024,7 +4081,7 @@ class App(tk.Tk):
         def _watch():
             proc.wait()
             log.info("mpv gen=%d 进程退出 (pid=%d)，调度主线程检查", gen, proc.pid)
-            self.after(0, lambda: self._on_mpv_exit(gen))
+            self._call_ui(self._on_mpv_exit, gen)
 
         threading.Thread(target=_watch, daemon=True).start()
         return proc
@@ -4230,51 +4287,69 @@ class App(tk.Tk):
         self._rec_btn.configure(state="normal")
         for btn in self._player_buttons.values():
             btn.configure(state="normal")
-        # Snapshot the remark on the Tk thread: _fetch_stream_info runs on a
-        # worker thread and must not touch tkinter variables.
+        # Snapshot the remark and bump probe sequence on the Tk thread so an
+        # older slow ffprobe never overwrites a newer captured URL's metadata.
+        self._probe_seq += 1
+        seq = self._probe_seq
         threading.Thread(
             target=self._fetch_stream_info,
-            args=(url, record_history, self._remark_var.get()),
+            args=(url, record_history, self._remark_var.get(), seq),
             daemon=True,
         ).start()
 
-    def _fetch_stream_info(self, url: str, record_history: bool = True, remark: str = "") -> None:
+    def _fetch_stream_info(
+        self, url: str, record_history: bool = True, remark: str = "", seq: int = 0
+    ) -> None:
         """Probe *url* for stream metadata (worker thread — no Tk access)."""
         data = _get_stream_info(url)
         if data.get("error"):
             log.warning("流信息解析不可用: %s", data["error"])
-            self._stream_duration = None
-            self._call_ui(self._info_var.set,
-                          "流信息: 解析失败（未找到 ffprobe，可在 config.json 配置 ffmpeg_dir，或安装 ffmpeg 到 PATH）")
+            self._call_ui(
+                self._apply_stream_info,
+                seq,
+                url,
+                None,
+                "流信息: 解析失败（未找到 ffprobe，可在 config.json 配置 ffmpeg_dir，或安装 ffmpeg 到 PATH）",
+                None,
+            )
             if record_history:
                 _add_history_record(url, {}, remark=remark)
             return
         info = _parse_stream_info(data)
+        duration_val: float | None = None
         duration_str = info.get("duration", "未知")
         if duration_str not in ("未知", "直播中"):
             try:
                 parts = duration_str.split(":")
                 if len(parts) == 3:
-                    # HH:MM:SS 格式
-                    self._stream_duration = float(parts[0]) * 3600 + float(parts[1]) * 60 + float(parts[2])
+                    duration_val = float(parts[0]) * 3600 + float(parts[1]) * 60 + float(parts[2])
                 elif len(parts) == 2:
-                    # MM:SS 格式
-                    self._stream_duration = float(parts[0]) * 60 + float(parts[1])
-                else:
-                    self._stream_duration = None
+                    duration_val = float(parts[0]) * 60 + float(parts[1])
             except (ValueError, IndexError):
-                self._stream_duration = None
-        else:
-            self._stream_duration = None
+                duration_val = None
         line1, line2 = _format_stream_info(info)
         combined = f"{line1}  {line2}" if line2 else line1
-        self._call_ui(self._info_var.set, combined)
-        # Cache the result so playlist entries and later probes reuse it.
-        self._call_ui(self._apply_probe_result, url, info)
+        self._call_ui(self._apply_stream_info, seq, url, duration_val, combined, info)
 
         # Save to history
         if record_history:
             _add_history_record(url, info, remark=remark)
+
+    def _apply_stream_info(
+        self,
+        seq: int,
+        url: str,
+        duration_val: float | None,
+        display_text: str,
+        info: dict | None,
+    ) -> None:
+        """Apply probe results on the UI thread; drop stale UI updates."""
+        if info is not None:
+            self._apply_probe_result(url, info)
+        if seq and seq != self._probe_seq:
+            return
+        self._stream_duration = duration_val
+        self._info_var.set(display_text)
 
     def _update_remark_mode(self) -> None:
         for child in self._remark_frame.winfo_children():
@@ -4307,12 +4382,13 @@ class App(tk.Tk):
             remark = var.get().strip()
             self._remark_var.set(remark)
             if url:
-                records = _load_history()
-                for record in reversed(records):
-                    if record["url"] == url:
-                        record["remark"] = remark
-                        break
-                _save_history(records)
+                with _HISTORY_LOCK:
+                    records = _load_history()
+                    for record in reversed(records):
+                        if record["url"] == url:
+                            record["remark"] = remark
+                            break
+                    _save_history(records)
             self._update_remark_mode()
             dialog.destroy()
 
@@ -4612,6 +4688,30 @@ def _enable_crash_dumps():
         return _FT_FILE
     except Exception:
         return None
+
+
+def _close_crash_dumps() -> None:
+    """Disable faulthandler, close the dump handle, and remove empty dump files."""
+    global _FT_FILE
+    fh = _FT_FILE
+    _FT_FILE = None
+    if fh is None:
+        return
+    path = Path(fh.name) if getattr(fh, "name", None) else None
+    try:
+        faulthandler.disable()
+    except Exception:
+        pass
+    try:
+        fh.close()
+    except Exception:
+        pass
+    if path is not None:
+        try:
+            if path.exists() and path.stat().st_size == 0:
+                path.unlink()
+        except OSError:
+            pass
 
 
 def _start_hang_watchdog(app: App, ft_file, threshold: float = 90.0, interval: float = 5.0) -> None:

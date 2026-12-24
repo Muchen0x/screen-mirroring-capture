@@ -59,11 +59,16 @@ class _Tag:
 def _tlv_decode(data: bytes) -> dict[int, bytes]:
     res: dict[int, bytes] = {}
     ptr = 0
-    while ptr < len(data):
+    n = len(data)
+    while ptr + 2 <= n:
         tag, length = data[ptr], data[ptr + 1]
-        value = data[ptr + 2 : ptr + 2 + length]
+        end = ptr + 2 + length
+        if end > n:
+            log.debug("TLV truncated: tag=%d need=%d avail=%d", tag, length, n - ptr - 2)
+            break
+        value = data[ptr + 2 : end]
         res[tag] = res.get(tag, b"") + value
-        ptr += 2 + length
+        ptr = end
     return res
 
 
@@ -78,7 +83,8 @@ def _tlv_encode(items: list) -> bytes:
             for j in range(length // 255):
                 out += bytes([tag, 0xFF]) + value[j * 255 : (j + 1) * 255]
             left = length % 255
-            out += bytes([tag, left]) + value[-left:]
+            if left:
+                out += bytes([tag, left]) + value[-left:]
     return out
 
 
@@ -252,10 +258,17 @@ class HapSession:
         )
 
     def _ps_m4(self, req: dict[int, bytes]) -> bytes:
-        assert self._srp is not None
-        self._srp.set_client_public(req[_Tag.PUBLICKEY])
+        if self._srp is None:
+            log.warning("pair-setup: M3 received before M1")
+            return _tlv_encode([_Tag.STATE, b"\x04", _Tag.ERROR, b"\x01"])
+        client_pub = req.get(_Tag.PUBLICKEY)
+        client_proof = req.get(_Tag.PROOF)
+        if not client_pub or not client_proof:
+            log.warning("pair-setup: missing PUBLICKEY or PROOF in M3")
+            return _tlv_encode([_Tag.STATE, b"\x04", _Tag.ERROR, b"\x01"])
+        self._srp.set_client_public(client_pub)
         try:
-            self._srp.verify(req[_Tag.PROOF])
+            self._srp.verify(client_proof)
         except (ValueError, AssertionError):
             log.warning("pair-setup: SRP verification failed")
             return _tlv_encode([_Tag.STATE, b"\x04", _Tag.ERROR, b"\x02"])
@@ -273,23 +286,34 @@ class HapSession:
 
     def pair_verify(self, body: bytes) -> bytes:
         req = _tlv_decode(body)
-        state = req[_Tag.STATE]
+        state = req.get(_Tag.STATE)
         if state == b"\x01":
-            return self._pv_m2(req[_Tag.PUBLICKEY])
+            client_pub = req.get(_Tag.PUBLICKEY)
+            if not client_pub:
+                log.warning("pair-verify: missing PUBLICKEY in M1")
+                return _tlv_encode([_Tag.STATE, b"\x02", _Tag.ERROR, b"\x01"])
+            return self._pv_m2(client_pub)
         if state == b"\x03":
-            return self._pv_m4(req[_Tag.ENCRYPTEDDATA])
+            encrypted = req.get(_Tag.ENCRYPTEDDATA)
+            if not encrypted:
+                log.warning("pair-verify: missing ENCRYPTEDDATA in M3")
+                return _tlv_encode([_Tag.STATE, b"\x04", _Tag.ERROR, b"\x01"])
+            return self._pv_m4(encrypted)
         return _tlv_encode([_Tag.STATE, b"\x02", _Tag.ERROR, b"\x01"])
 
     def _pv_m2(self, client_pub: bytes) -> bytes:
+        try:
+            peer_key = x25519.X25519PublicKey.from_public_bytes(client_pub)
+        except ValueError:
+            log.warning("pair-verify: invalid client public key (%d bytes)", len(client_pub))
+            return _tlv_encode([_Tag.STATE, b"\x02", _Tag.ERROR, b"\x02"])
         self._client_cv_pub = client_pub
         self._cv_priv = x25519.X25519PrivateKey.generate()
         self._cv_pub = self._cv_priv.public_key().public_bytes(
             encoding=serialization.Encoding.Raw,
             format=serialization.PublicFormat.Raw,
         )
-        self.shared_key = self._cv_priv.exchange(
-            x25519.X25519PublicKey.from_public_bytes(client_pub)
-        )
+        self.shared_key = self._cv_priv.exchange(peer_key)
         info = self._cv_pub + self._id + client_pub
         sig = self._ltsk.sign(info)
         sub_tlv = _tlv_encode(
@@ -315,6 +339,9 @@ class HapSession:
         )
 
     def _pv_m4(self, encrypted: bytes) -> bytes:
+        if self.shared_key is None or len(encrypted) < 16:
+            log.warning("pair-verify: invalid M3 state or ciphertext length")
+            return _tlv_encode([_Tag.STATE, b"\x04", _Tag.ERROR, b"\x02"])
         prk = _hkdf_extract(b"Pair-Verify-Encrypt-Salt", self.shared_key)
         skey = _hkdf_expand(prk, b"Pair-Verify-Encrypt-Info", 32)
         try:
@@ -351,9 +378,9 @@ class HAPSocket:
             prk, b"Control-Write-Encryption-Key\x01", hashlib.sha512
         ).digest()[:32]
 
-        self._in_buf: bytes | None = None
-        self._in_total = 0
-        self._in_got = 0
+        self._out_cipher = ChaCha20Poly1305(self.out_key)
+        self._in_cipher = ChaCha20Poly1305(self.in_key)
+        self._plain_buf = bytearray()
 
     def __getattr__(self, name):
         return getattr(self.socket, name)
@@ -371,67 +398,62 @@ class HAPSocket:
 
         return _sock_mod.socket.makefile(self, *args, **kwargs)
 
-    def recv_into(self, buf, nbytes=1042, flags=0):
-        data = self.recv(nbytes, flags)
-        for i, b in enumerate(data):
-            buf[i] = b
-        return len(data)
+    def _recv_exact(self, n: int) -> bytes | None:
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = self.socket.recv(n - len(buf))
+            if not chunk:
+                return None
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def recv_into(self, buf, nbytes=0, flags=0):
+        view = memoryview(buf)
+        cap = len(view) if not nbytes else min(nbytes, len(view))
+        if cap <= 0:
+            return 0
+        data = self.recv(cap, flags)
+        n = len(data)
+        view[:n] = data
+        return n
 
     def recv(self, buflen=1042, flags=0):
-        result = b""
-        while buflen > 1:
-            if self._in_buf is None:
-                if buflen < self.LEN_SIZE:
-                    return result
-                raw = self.socket.recv(self.LEN_SIZE)
-                if not raw:
-                    return result
-                if len(raw) < self.LEN_SIZE:
-                    raw += self.socket.recv(self.LEN_SIZE - len(raw))
-                block_len = struct.unpack("<H", raw)[0]
-                self._in_total = block_len + 16
-                self._in_got = 0
-                self._in_buf = b""
-                buflen -= self.LEN_SIZE
-            else:
-                part = self.socket.recv(min(buflen, self._in_total - self._in_got))
-                if not part:
-                    return result
-                self._in_buf += part
-                buflen -= len(part)
-                self._in_got += len(part)
-                if self._in_got == self._in_total:
-                    nonce = struct.pack("Q", self.in_count).rjust(12, b"\x00")
-                    block_len = self._in_total - 16
-                    from Crypto.Cipher import ChaCha20_Poly1305 as CC
-
-                    c = CC.new(key=self.in_key, nonce=nonce)
-                    c.update(struct.pack("H", block_len))
-                    result += c.decrypt_and_verify(
-                        self._in_buf[:-16], self._in_buf[-16:]
-                    )
-                    self.in_count += 1
-                    self._in_buf = None
-                    break
-        return result
+        if buflen <= 0:
+            return b""
+        if not self._plain_buf:
+            hdr = self._recv_exact(self.LEN_SIZE)
+            if hdr is None:
+                return b""
+            block_len = struct.unpack("<H", hdr)[0]
+            ct_and_tag = self._recv_exact(block_len + 16)
+            if ct_and_tag is None:
+                return b""
+            nonce = struct.pack("<Q", self.in_count).rjust(12, b"\x00")
+            plain = self._in_cipher.decrypt(nonce, ct_and_tag, hdr)
+            self.in_count += 1
+            self._plain_buf.extend(plain)
+        take = min(buflen, len(self._plain_buf))
+        out = bytes(self._plain_buf[:take])
+        del self._plain_buf[:take]
+        return out
 
     def send(self, data, flags=0):
         return self.sendall(data, flags)
 
     def sendall(self, data, flags=0):
-        from Crypto.Cipher import ChaCha20_Poly1305 as CC
-
-        result = b""
+        result = bytearray()
         offset = 0
         total = len(data)
         while offset < total:
             length = min(total - offset, self.MAX_BLOCK)
-            nonce = struct.pack("Q", self.out_count).rjust(12, b"\x00")
-            c = CC.new(key=self.out_key, nonce=nonce)
-            c.update(struct.pack("H", length))
-            enc, tag = c.encrypt_and_digest(bytearray(data[offset : offset + length]))
-            result += struct.pack("H", length) + enc + tag
+            aad = struct.pack("<H", length)
+            nonce = struct.pack("<Q", self.out_count).rjust(12, b"\x00")
+            ct_and_tag = self._out_cipher.encrypt(
+                nonce, bytes(data[offset : offset + length]), aad
+            )
+            result.extend(aad)
+            result.extend(ct_and_tag)
             offset += length
             self.out_count += 1
-        self.socket.sendall(result)
+        self.socket.sendall(bytes(result))
         return total

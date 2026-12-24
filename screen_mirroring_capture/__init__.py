@@ -32,7 +32,7 @@ log = logging.getLogger(__name__)
 from .http_util import ReceiverHTTPServer  # noqa: E402
 from .net import get_lan_ip, is_bindable  # noqa: E402
 from .ssdp import SSDPAdvertiser  # noqa: E402
-from .upnp import UPnPHandler  # noqa: E402
+from .upnp import make_upnp_handler  # noqa: E402
 
 __all__ = ["capture"]
 
@@ -143,17 +143,14 @@ def capture(
     if "dlna" in protocols:
         try:
             location = f"http://{local_ip}:{port}/device.xml"
-            UPnPHandler.device_uuid = dev_uuid
-            UPnPHandler.friendly_name = name
-            UPnPHandler.on_url = staticmethod(_handle)
-            UPnPHandler.on_play = staticmethod(on_play)
-            UPnPHandler._captured = False
-            # Subscribers are class-level state; drop leftovers from a previous
-            # run so we never NOTIFY a callback URL that is no longer valid.
-            with UPnPHandler._subscribers_lock:
-                UPnPHandler._subscribers.clear()
+            handler_cls = make_upnp_handler(
+                device_uuid=dev_uuid,
+                friendly_name=name,
+                on_url=_handle,
+                on_play=on_play,
+            )
 
-            server = ReceiverHTTPServer((bind_ip or "", port), UPnPHandler)
+            server = ReceiverHTTPServer((bind_ip or "", port), handler_cls)
             ssdp = SSDPAdvertiser(dev_uuid, location, local_ip)
             try:
                 ssdp.start()

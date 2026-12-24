@@ -171,7 +171,7 @@ class AirPlayHandler(BaseHTTPRequestHandler):
 
         if setup_plist and "streams" in setup_plist:
             streams_resp = []
-            cap = AirPlayHandler.audio_capture
+            cap = type(self).audio_capture
             for s in setup_plist["streams"]:
                 shk = s.get("shk")
                 if cap is not None and not cap.active and self._audio_output:
@@ -234,7 +234,7 @@ class AirPlayHandler(BaseHTTPRequestHandler):
     def do_TEARDOWN(self):
         if read_body(self) is None:
             return
-        cap = AirPlayHandler.audio_capture
+        cap = type(self).audio_capture
         if cap is not None and cap.active:
             n = cap.stop()
             print(f"  🎙️ Audio capture stopped ({n} packets)", file=sys.stderr)
@@ -316,10 +316,11 @@ class AirPlayHandler(BaseHTTPRequestHandler):
 
         if url and self.on_url:
             log.debug("AirPlay captured URL: %s", url)
-            AirPlayHandler._captured = True
+            cls = type(self)
+            cls._captured = True
             self.on_url(url)
-            if AirPlayHandler.on_play:
-                threading.Thread(target=AirPlayHandler.on_play, daemon=True).start()
+            if self.on_play:
+                threading.Thread(target=self.on_play, daemon=True).start()
 
         self._respond(200, b"")
 
@@ -329,10 +330,11 @@ class AirPlayHandler(BaseHTTPRequestHandler):
             url = plist.get("Content-Location") or plist.get("url")
             if url and self.on_url:
                 log.debug("AirPlay action captured URL: %s", url)
-                AirPlayHandler._captured = True
+                cls = type(self)
+                cls._captured = True
                 self.on_url(url)
-                if AirPlayHandler.on_play:
-                    threading.Thread(target=AirPlayHandler.on_play, daemon=True).start()
+                if self.on_play:
+                    threading.Thread(target=self.on_play, daemon=True).start()
         except Exception:
             pass
         self._respond(200, b"")
@@ -406,6 +408,8 @@ class AirPlayReceiver:
         self._server: ReceiverHTTPServer | None = None
         self._audio_cap: AudioCapture | None = None
 
+        self._handler_cls: type[AirPlayHandler] | None = None
+
     def start(self) -> None:
         ltsk = ed25519.Ed25519PrivateKey.generate()
         pk_hex = HapSession(ltsk=ltsk).public_key_hex
@@ -421,18 +425,25 @@ class AirPlayReceiver:
             except OSError:
                 log.warning("AirPlay: audio capture unavailable", exc_info=True)
                 self._audio_cap = None
-        AirPlayHandler.audio_capture = self._audio_cap
 
-        AirPlayHandler.on_url = staticmethod(self._on_url)
-        AirPlayHandler.on_play = self._on_play
-        AirPlayHandler.friendly_name = self._name
-        AirPlayHandler._captured = False
-        AirPlayHandler._ltsk = ltsk
-        AirPlayHandler._audio_output = self._audio_output
-        AirPlayHandler._audio_duration = self._audio_duration
+        handler_cls = type(
+            "BoundAirPlayHandler",
+            (AirPlayHandler,),
+            {
+                "audio_capture": self._audio_cap,
+                "on_url": staticmethod(self._on_url),
+                "on_play": staticmethod(self._on_play) if self._on_play is not None else None,
+                "friendly_name": self._name,
+                "_captured": False,
+                "_ltsk": ltsk,
+                "_audio_output": self._audio_output,
+                "_audio_duration": self._audio_duration,
+            },
+        )
+        self._handler_cls = handler_cls
 
         self._server = ReceiverHTTPServer(
-            (self._bind_ip or "", self._port), AirPlayHandler
+            (self._bind_ip or "", self._port), handler_cls
         )
         threading.Thread(target=self._server.serve_forever, daemon=True).start()
 
@@ -471,7 +482,9 @@ class AirPlayReceiver:
             except Exception:
                 log.debug("AirPlay: failed to close audio capture", exc_info=True)
             self._audio_cap = None
-        AirPlayHandler.audio_capture = None
+        if self._handler_cls is not None:
+            self._handler_cls.audio_capture = None
+            self._handler_cls = None
         if self._zc is not None:
             try:
                 if self._info is not None:
