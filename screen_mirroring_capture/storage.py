@@ -350,6 +350,7 @@ def _merge_session_to_history(session_file: Path) -> None:
     try:
         if not session_file.exists():
             return
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
         history_file = LOG_DIR / "history.log"
         with open(history_file, "a", encoding="utf-8") as hf:
             hf.write(session_file.read_text(encoding="utf-8"))
@@ -358,7 +359,7 @@ def _merge_session_to_history(session_file: Path) -> None:
         if history_file.exists() and history_file.stat().st_size > MAX_HISTORY_LOG_SIZE:
             lines = history_file.read_text(encoding="utf-8").splitlines()
             mid = len(lines) // 2
-            history_file.write_text("\n".join(lines[mid:]) + "\n", encoding="utf-8")
+            _atomic_write_text(history_file, "\n".join(lines[mid:]) + "\n")
     except Exception:
         log.debug("Failed to merge session to history", exc_info=True)
 

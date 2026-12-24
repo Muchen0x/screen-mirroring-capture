@@ -5,11 +5,13 @@ from __future__ import annotations
 import argparse
 import logging
 import shutil
-import signal
 import subprocess
 import sys
+from pathlib import Path
 
 from screen_mirroring_capture import PROTOCOLS, capture
+from screen_mirroring_capture.media import _build_record_cmd
+from screen_mirroring_capture.storage import _find_tool
 
 
 def _parse_duration(raw: str) -> float:
@@ -130,21 +132,59 @@ examples:
         print(url)
 
 
+def _graceful_stop_ffmpeg(proc: subprocess.Popen, *, grace_timeout: float = 5.0) -> None:
+    """Ask ffmpeg to finalize cleanly via stdin 'q\\n', falling back to terminate/kill."""
+    try:
+        if proc.stdin:
+            proc.stdin.write("q\n")
+            proc.stdin.flush()
+            proc.stdin.close()
+    except Exception:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+    try:
+        proc.wait(timeout=grace_timeout)
+        return
+    except Exception:
+        pass
+    try:
+        proc.terminate()
+        proc.wait(timeout=2.0)
+        return
+    except Exception:
+        pass
+    try:
+        proc.kill()
+        proc.wait(timeout=1.0)
+    except Exception:
+        pass
+
+
 def _record(url: str, output: str, duration: str | None) -> None:
-    ffmpeg = shutil.which("ffmpeg")
+    ffmpeg = _find_tool("ffmpeg") or shutil.which("ffmpeg")
     if not ffmpeg:
         print("Error: ffmpeg not found in PATH", file=sys.stderr)
         sys.exit(1)
 
-    cmd = [ffmpeg, "-hide_banner", "-loglevel", "info", "-re", "-i", url, "-c", "copy"]
-    if duration:
-        cmd.extend(["-t", duration])
-    cmd.extend(["-y", output])
+    dur_sec = _parse_duration(duration) if duration else None
+    Path(output).parent.mkdir(parents=True, exist_ok=True)
+    cmd = _build_record_cmd(ffmpeg, url, output, dur_sec)
 
     print(f"  Recording to {output}...\n", file=sys.stderr)
-    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL)
-    signal.signal(signal.SIGINT, lambda *_: proc.send_signal(signal.SIGINT))
-    proc.wait()
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    try:
+        proc.wait()
+    except KeyboardInterrupt:
+        print("\n  Stopping recording cleanly...", file=sys.stderr)
+        _graceful_stop_ffmpeg(proc)
     print(f"\n  Saved to {output}", file=sys.stderr)
 
 

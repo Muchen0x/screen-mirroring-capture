@@ -56,7 +56,9 @@ class SSDPAdvertiser:
         self._location = location
         self._local_ip = local_ip
         self._stop = threading.Event()
+        self._sock_lock = threading.Lock()
         self._sock: socket.socket | None = None
+        self._thread: threading.Thread | None = None
         self._listening = False
         # Populated when 1900/UDP cannot be used; callers surface it to the user.
         self.error: str | None = None
@@ -100,11 +102,20 @@ class SSDPAdvertiser:
             self._location,
             self._local_ip,
         )
-        threading.Thread(target=self._loop, daemon=True).start()
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
 
     def stop(self) -> None:
         log.info("SSDP 服务广播停止")
         self._stop.set()
+        with self._sock_lock:
+            sock = self._sock
+            self._sock = None
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
 
     def _open_listen_socket(self) -> socket.socket:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
@@ -190,6 +201,9 @@ class SSDPAdvertiser:
         except Exception:
             log.warning("SSDP 广播线程异常退出", exc_info=True)
         finally:
+            with self._sock_lock:
+                if self._sock is sock:
+                    self._sock = None
             try:
                 sock.close()
             except OSError:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import faulthandler
 import logging
 import os
 import subprocess
@@ -10,6 +11,7 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
+from typing import TextIO
 
 from PySide6.QtCore import QObject, QPoint, QPointF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QAction
@@ -41,6 +43,7 @@ from ..single_instance import (
 from ..storage import (
     IPC_MODE_QUEUE,
     IPC_MODE_REPLACE,
+    LOG_DIR,
     _DEFAULT_PORTS,
     _HISTORY_LOCK,
     _META_FIELDS,
@@ -1459,6 +1462,36 @@ class MainWindow(FramelessWindow):
         QApplication.quit()
 
 
+def _enable_crash_faulthandler(log_dir: Path | None = None) -> TextIO | None:
+    """Enable faulthandler writing native crash tracebacks to LOG_DIR/crash.log."""
+    target_dir = log_dir if log_dir is not None else LOG_DIR
+    try:
+        target_dir.mkdir(parents=True, exist_ok=True)
+        fh = open(target_dir / "crash.log", "a", encoding="utf-8")
+        faulthandler.enable(file=fh, all_threads=True)
+        return fh
+    except Exception:
+        return None
+
+
+def _disable_crash_faulthandler(fh: TextIO | None) -> None:
+    """Disable faulthandler and safely flush/close the crash log handle."""
+    if fh is None:
+        return
+    try:
+        faulthandler.disable()
+    except Exception:
+        pass
+    try:
+        fh.flush()
+    except Exception:
+        pass
+    try:
+        fh.close()
+    except Exception:
+        pass
+
+
 def run_app() -> None:
     """Launch the PySide6 desktop application with single-instance protection."""
     _cleanup_stale_files()
@@ -1471,20 +1504,21 @@ def run_app() -> None:
             log.warning("已有实例在运行，但未能将其调到前台，本次启动退出")
         sys.exit(EXIT_ALREADY_RUNNING)
 
-    app = QApplication.instance() or QApplication(sys.argv)
-    app.setFont(ui_font())
-    app.setStyleSheet(build_app_stylesheet())
-    app.setQuitOnLastWindowClosed(False)
-
-    interaction_filter = GlobalInteractionFilter(app)
-    app.installEventFilter(interaction_filter)
-
-    win = MainWindow()
-    instance.listen(win.request_activate_from_thread)
-    win.show()
-
+    crash_fh = _enable_crash_faulthandler()
     try:
+        app = QApplication.instance() or QApplication(sys.argv)
+        app.setFont(ui_font())
+        app.setStyleSheet(build_app_stylesheet())
+        app.setQuitOnLastWindowClosed(False)
+
+        interaction_filter = GlobalInteractionFilter(app)
+        app.installEventFilter(interaction_filter)
+
+        win = MainWindow()
+        instance.listen(win.request_activate_from_thread)
+        win.show()
         code = app.exec()
     finally:
         instance.release()
+        _disable_crash_faulthandler(crash_fh)
     sys.exit(code)
