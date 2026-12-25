@@ -14,8 +14,9 @@ import re
 import socket
 import sys
 import threading
+from concurrent.futures import Future, ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler
-from typing import Callable
+from typing import Any, Callable
 
 from cryptography.hazmat.primitives.asymmetric import ed25519
 from zeroconf import ServiceInfo, Zeroconf
@@ -55,6 +56,7 @@ def _get_device_id() -> str:
 _DEVICE_ID = _get_device_id()
 _PI = "2e388006-13ba-4041-9a67-25dd4a43d536"
 _SRCVERS = "366.0"
+_CALLBACK_MAX_WORKERS = 4
 
 
 class AirPlayHandler(BaseHTTPRequestHandler):
@@ -78,6 +80,42 @@ class AirPlayHandler(BaseHTTPRequestHandler):
     # Owned by AirPlayReceiver: one capture per receiver, not per connection,
     # because TEARDOWN arrives on a different TCP connection than SETUP.
     audio_capture: AudioCapture | None = None
+    _callback_executor: ThreadPoolExecutor | None = None
+    _executor_lock = threading.Lock()
+    _executor_closed: bool = False
+
+    @classmethod
+    def _get_callback_executor(cls) -> ThreadPoolExecutor | None:
+        with cls._executor_lock:
+            if cls._executor_closed:
+                return None
+            if cls._callback_executor is None:
+                cls._callback_executor = ThreadPoolExecutor(
+                    max_workers=_CALLBACK_MAX_WORKERS,
+                    thread_name_prefix="smc-airplay-cb",
+                )
+            return cls._callback_executor
+
+    @classmethod
+    def _submit_callback(cls, fn: Callable[..., Any], *args: Any) -> Future | None:
+        executor = cls._get_callback_executor()
+        if executor is None:
+            return None
+        try:
+            return executor.submit(fn, *args)
+        except RuntimeError:
+            log.debug("AirPlay callback executor already shut down; dropping callback")
+            return None
+
+    @classmethod
+    def shutdown_executor(cls, *, wait: bool = False) -> None:
+        """Gracefully shut down this handler class's bounded callback thread pool."""
+        with cls._executor_lock:
+            cls._executor_closed = True
+            executor = cls._callback_executor
+            cls._callback_executor = None
+        if executor is not None:
+            executor.shutdown(wait=wait, cancel_futures=True)
 
     def setup(self):
         super().setup()
@@ -320,7 +358,7 @@ class AirPlayHandler(BaseHTTPRequestHandler):
             cls._captured = True
             self.on_url(url)
             if self.on_play:
-                threading.Thread(target=self.on_play, daemon=True).start()
+                cls._submit_callback(self.on_play)
 
         self._respond(200, b"")
 
@@ -334,7 +372,7 @@ class AirPlayHandler(BaseHTTPRequestHandler):
                 cls._captured = True
                 self.on_url(url)
                 if self.on_play:
-                    threading.Thread(target=self.on_play, daemon=True).start()
+                    cls._submit_callback(self.on_play)
         except Exception:
             pass
         self._respond(200, b"")
@@ -438,6 +476,9 @@ class AirPlayReceiver:
                 "_ltsk": ltsk,
                 "_audio_output": self._audio_output,
                 "_audio_duration": self._audio_duration,
+                "_callback_executor": None,
+                "_executor_lock": threading.Lock(),
+                "_executor_closed": False,
             },
         )
         self._handler_cls = handler_cls
@@ -484,6 +525,7 @@ class AirPlayReceiver:
             self._audio_cap = None
         if self._handler_cls is not None:
             self._handler_cls.audio_capture = None
+            self._handler_cls.shutdown_executor(wait=False)
             self._handler_cls = None
         if self._zc is not None:
             try:

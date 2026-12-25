@@ -422,6 +422,103 @@ class TestProbeService(unittest.TestCase):
         self.assertTrue(has_err2)
         self.assertIsNone(svc.get_cached(u_err))
         self.assertEqual(seq_err, err_res[0][2])
+        svc.shutdown(wait=True)
+
+    def test_max_concurrency_bounded_to_two(self) -> None:
+        import time
+
+        lock = threading.Lock()
+        active = 0
+        peak = 0
+        completed = 0
+        all_done = threading.Event()
+        total = 8
+
+        def slow_probe(url: str) -> dict:
+            nonlocal active, peak
+            with lock:
+                active += 1
+                peak = max(peak, active)
+            try:
+                time.sleep(0.03)
+            finally:
+                with lock:
+                    active -= 1
+            return {"video_codec": "h264", "duration_sec": 10.0}
+
+        svc = ProbeService(probe_fn=slow_probe, parse_fn=lambda d: d)
+        try:
+            self.assertEqual(svc.max_workers, 2)
+
+            def on_ready(_u: str, _info: dict, _seq: int) -> None:
+                nonlocal completed
+                with lock:
+                    completed += 1
+                    if completed >= total:
+                        all_done.set()
+
+            for i in range(total):
+                svc.probe_async(_stream(f"conc_{i}.m3u8"), on_ready)
+
+            self.assertTrue(all_done.wait(timeout=5.0))
+            self.assertLessEqual(peak, 2)
+            self.assertGreaterEqual(peak, 1)
+        finally:
+            svc.shutdown(wait=True)
+
+    def test_lru_cache_evicts_oldest_beyond_500(self) -> None:
+        svc = ProbeService(probe_fn=lambda _u: {}, parse_fn=lambda d: d)
+        try:
+            self.assertEqual(svc.max_cache_size, 500)
+            for i in range(500):
+                svc.commit_result(_stream(f"lru_{i}.m3u8"), {"duration_sec": float(i)}, i + 1)
+            self.assertEqual(len(svc.cache), 500)
+
+            # Touch entry 0 so it becomes most-recently-used and survives eviction
+            self.assertIsNotNone(svc.get_cached(_stream("lru_0.m3u8")))
+
+            # Add 5 more entries -> entries 1..5 must be evicted, entry 0 retained
+            for i in range(500, 505):
+                svc.commit_result(_stream(f"lru_{i}.m3u8"), {"duration_sec": float(i)}, i + 1)
+
+            self.assertEqual(len(svc.cache), 500)
+            self.assertIsNotNone(svc.get_cached(_stream("lru_0.m3u8")))
+            for evicted_i in range(1, 6):
+                self.assertIsNone(svc.get_cached(_stream(f"lru_{evicted_i}.m3u8")))
+            self.assertIsNotNone(svc.get_cached(_stream("lru_504.m3u8")))
+        finally:
+            svc.shutdown(wait=True)
+
+    def test_shutdown_cancels_queued_probes(self) -> None:
+        gate = threading.Event()
+        started_two = threading.Event()
+        started_urls: list[str] = []
+        callbacks: list[str] = []
+        lock = threading.Lock()
+
+        def blocking_probe(url: str) -> dict:
+            with lock:
+                started_urls.append(url)
+                if len(started_urls) >= 2:
+                    started_two.set()
+            gate.wait(timeout=3.0)
+            return {"video_codec": "h264"}
+
+        svc = ProbeService(probe_fn=blocking_probe, parse_fn=lambda d: d)
+        try:
+            for i in range(6):
+                svc.probe_async(_stream(f"cancel_{i}.m3u8"), lambda u, _info, _s: callbacks.append(u))
+
+            self.assertTrue(started_two.wait(timeout=2.0))
+            cancelled = svc.shutdown(wait=False)
+            self.assertEqual(cancelled, 4)
+            self.assertIsNone(svc.probe_async(_stream("after_shutdown.m3u8"), lambda *_a: None))
+        finally:
+            gate.set()
+            svc.shutdown(wait=True)
+
+        self.assertEqual(len(started_urls), 2)
+        self.assertEqual(callbacks, [])
 
     def test_services_package_has_no_qt_dependency(self) -> None:
         for mod_name in (

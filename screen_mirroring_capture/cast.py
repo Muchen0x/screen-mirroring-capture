@@ -83,30 +83,54 @@ def _payload_dict(msg: CastMessage) -> dict:
         return {}
 
 
+_CERT_CACHE_LOCK = threading.Lock()
+_CERT_CACHE: tuple[bytes, bytes] | None = None  # (cert_pem, key_pem)
+
+
+def _get_cached_self_signed_pem() -> tuple[bytes, bytes]:
+    """Generate and cache a process-wide self-signed TLS cert+key PEM pair."""
+    global _CERT_CACHE
+    cached = _CERT_CACHE
+    if cached is not None:
+        return cached
+    with _CERT_CACHE_LOCK:
+        if _CERT_CACHE is not None:
+            return _CERT_CACHE
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+        now = datetime.datetime.now(datetime.timezone.utc)
+        subject = issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "CastReceiver")])
+        cert = (
+            x509.CertificateBuilder()
+            .subject_name(subject)
+            .issuer_name(issuer)
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now)
+            .not_valid_after(now + datetime.timedelta(days=365))
+            .sign(key, hashes.SHA256())
+        )
+
+        key_pem = key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.TraditionalOpenSSL,
+            serialization.NoEncryption(),
+        )
+        cert_pem = cert.public_bytes(serialization.Encoding.PEM)
+        _CERT_CACHE = (cert_pem, key_pem)
+        return _CERT_CACHE
+
+
 def _generate_self_signed_cert(tmpdir: str) -> tuple[str, str]:
-    """Generate a self-signed cert+key pair using cryptography library."""
+    """Write the process-cached self-signed cert+key pair into ``tmpdir``."""
     cert_path = str(Path(tmpdir) / "cast.crt")
     key_path = str(Path(tmpdir) / "cast.key")
 
-    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-
-    now = datetime.datetime.now(datetime.timezone.utc)
-    subject = issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "CastReceiver")])
-    cert = (
-        x509.CertificateBuilder()
-        .subject_name(subject)
-        .issuer_name(issuer)
-        .public_key(key.public_key())
-        .serial_number(x509.random_serial_number())
-        .not_valid_before(now)
-        .not_valid_after(now + datetime.timedelta(days=365))
-        .sign(key, hashes.SHA256())
-    )
-
+    cert_pem, key_pem = _get_cached_self_signed_pem()
     with open(key_path, "wb") as f:
-        f.write(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.TraditionalOpenSSL, serialization.NoEncryption()))
+        f.write(key_pem)
     with open(cert_path, "wb") as f:
-        f.write(cert.public_bytes(serialization.Encoding.PEM))
+        f.write(cert_pem)
 
     return cert_path, key_path
 

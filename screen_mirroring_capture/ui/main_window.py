@@ -2155,6 +2155,7 @@ class MainWindow(FramelessWindow):
             self._capture_thread.join(timeout=1.5)
 
         self._recorder_service.stop_and_wait(timeout=1.5)
+        self._probe_service.shutdown(wait=False)
         self._player_service.cleanup_playlist()
 
         if self._log_handler is not None:

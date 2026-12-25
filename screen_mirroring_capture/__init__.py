@@ -165,6 +165,7 @@ def capture(
 
             server = ReceiverHTTPServer((bind_ip or "", port), handler_cls)
             ssdp = SSDPAdvertiser(dev_uuid, location, local_ip)
+            shutdown_cb = getattr(handler_cls, "shutdown_executor", None)
             try:
                 ssdp.start()
                 ssdp_error = getattr(ssdp, "error", None)
@@ -178,8 +179,12 @@ def capture(
             except Exception:
                 server.server_close()
                 ssdp.stop()
+                if callable(shutdown_cb):
+                    shutdown_cb(wait=False)
                 raise
             cleanups.extend([server.shutdown, server.server_close, ssdp.stop])
+            if callable(shutdown_cb):
+                cleanups.append(shutdown_cb)
             started.append("dlna")
             log.info("DLNA advertised on %s:%d", local_ip, port)
             print(f'  📺 DLNA    "{name}" on {local_ip}:{port}', file=sys.stderr)

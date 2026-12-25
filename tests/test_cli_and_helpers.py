@@ -110,6 +110,28 @@ class TestCastReceiverImprovements(unittest.TestCase):
             dep_warnings = [w for w in caught if issubclass(w.category, DeprecationWarning)]
             self.assertEqual(dep_warnings, [])
 
+    def test_cert_generation_reuses_process_cache(self):
+        from unittest import mock
+        import screen_mirroring_capture.cast as cast_mod
+
+        orig_cache = cast_mod._CERT_CACHE
+        orig_gen = cast_mod.rsa.generate_private_key
+        cast_mod._CERT_CACHE = None
+        try:
+            with mock.patch.object(cast_mod.rsa, "generate_private_key", wraps=orig_gen) as spy_gen:
+                with tempfile.TemporaryDirectory() as tmp1, tempfile.TemporaryDirectory() as tmp2:
+                    with warnings.catch_warnings(record=True) as caught:
+                        warnings.simplefilter("always", DeprecationWarning)
+                        c1, k1 = _generate_self_signed_cert(tmp1)
+                        c2, k2 = _generate_self_signed_cert(tmp2)
+                    self.assertEqual(spy_gen.call_count, 1)
+                    self.assertEqual(Path(c1).read_bytes(), Path(c2).read_bytes())
+                    self.assertEqual(Path(k1).read_bytes(), Path(k2).read_bytes())
+                    dep_warnings = [w for w in caught if issubclass(w.category, DeprecationWarning)]
+                    self.assertEqual(dep_warnings, [])
+        finally:
+            cast_mod._CERT_CACHE = orig_cache
+
 
 if __name__ == "__main__":
     unittest.main()

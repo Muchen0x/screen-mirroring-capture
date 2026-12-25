@@ -86,5 +86,64 @@ class TestCastFraming(unittest.TestCase):
         self.assertEqual(msg.namespace, "")
 
 
+class TestReceiverCallbackBoundedPools(unittest.TestCase):
+    """UPnPHandler and AirPlayHandler dispatch callbacks via bounded thread pools."""
+
+    def _assert_bounded_pool(self, handler_cls, max_workers: int = 4) -> None:
+        import time
+
+        lock = threading.Lock()
+        active = 0
+        peak = 0
+        done = 0
+        all_done = threading.Event()
+        total = 12
+
+        def work() -> None:
+            nonlocal active, peak, done
+            with lock:
+                active += 1
+                peak = max(peak, active)
+            time.sleep(0.02)
+            with lock:
+                active -= 1
+                done += 1
+                if done >= total:
+                    all_done.set()
+
+        try:
+            for _ in range(total):
+                fut = handler_cls._submit_callback(work)
+                self.assertIsNotNone(fut)
+            self.assertTrue(all_done.wait(timeout=5.0))
+            self.assertLessEqual(peak, max_workers)
+            self.assertGreaterEqual(peak, 1)
+        finally:
+            handler_cls.shutdown_executor(wait=True)
+
+        # Post-shutdown submissions are dropped safely without raising
+        self.assertIsNone(handler_cls._submit_callback(lambda: None))
+
+    def test_upnp_handler_callback_pool_bounded_and_recycled(self):
+        from screen_mirroring_capture.upnp import make_upnp_handler
+
+        bound = make_upnp_handler(device_uuid="uuid:pool-test", friendly_name="TV", on_url=None)
+        self._assert_bounded_pool(bound, max_workers=4)
+
+    def test_airplay_handler_callback_pool_bounded_and_recycled(self):
+        from screen_mirroring_capture.airplay import AirPlayHandler
+
+        bound = type(
+            "TestBoundAirPlayHandler",
+            (AirPlayHandler,),
+            {
+                "_callback_executor": None,
+                "_executor_lock": threading.Lock(),
+                "_executor_closed": False,
+            },
+        )
+        self._assert_bounded_pool(bound, max_workers=4)
+
+
 if __name__ == "__main__":
     unittest.main()

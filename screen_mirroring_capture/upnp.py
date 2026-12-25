@@ -14,8 +14,9 @@ import re
 import threading
 import time
 import uuid
+from concurrent.futures import Future, ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler
-from typing import Callable
+from typing import Any, Callable
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
@@ -24,10 +25,11 @@ from .http_util import read_body
 
 log = logging.getLogger(__name__)
 
-# Event subscribers are bounded: every NOTIFY costs a thread, and a controller
-# never needs more than a couple of subscriptions.
+# Event subscribers are bounded: every NOTIFY runs on a bounded callback pool,
+# and a controller never needs more than a couple of subscriptions.
 _MAX_SUBSCRIBERS = 32
 _SUBSCRIBER_TTL = 1800.0  # seconds, also the TIMEOUT we advertise
+_CALLBACK_MAX_WORKERS = 4
 
 _LAST_CHANGE_STOPPED = (
     "&lt;Event xmlns=&quot;urn:schemas-upnp-org:metadata-1-0/AVT/&quot;&gt;"
@@ -118,6 +120,42 @@ class UPnPHandler(BaseHTTPRequestHandler):
     # sid -> (callback URL, monotonic expiry)
     _subscribers: dict[str, tuple[str, float]] = {}
     _subscribers_lock = threading.Lock()
+    _callback_executor: ThreadPoolExecutor | None = None
+    _executor_lock = threading.Lock()
+    _executor_closed: bool = False
+
+    @classmethod
+    def _get_callback_executor(cls) -> ThreadPoolExecutor | None:
+        with cls._executor_lock:
+            if cls._executor_closed:
+                return None
+            if cls._callback_executor is None:
+                cls._callback_executor = ThreadPoolExecutor(
+                    max_workers=_CALLBACK_MAX_WORKERS,
+                    thread_name_prefix="smc-upnp-cb",
+                )
+            return cls._callback_executor
+
+    @classmethod
+    def _submit_callback(cls, fn: Callable[..., Any], *args: Any) -> Future | None:
+        executor = cls._get_callback_executor()
+        if executor is None:
+            return None
+        try:
+            return executor.submit(fn, *args)
+        except RuntimeError:
+            log.debug("UPnP callback executor already shut down; dropping callback")
+            return None
+
+    @classmethod
+    def shutdown_executor(cls, *, wait: bool = False) -> None:
+        """Gracefully shut down this handler class's bounded callback thread pool."""
+        with cls._executor_lock:
+            cls._executor_closed = True
+            executor = cls._callback_executor
+            cls._callback_executor = None
+        if executor is not None:
+            executor.shutdown(wait=wait, cancel_futures=True)
 
     def log_message(self, *_):
         pass
@@ -210,7 +248,7 @@ class UPnPHandler(BaseHTTPRequestHandler):
             )
         elif "Play" in action:
             if self.on_play:
-                threading.Thread(target=self.on_play, daemon=True).start()
+                type(self)._submit_callback(self.on_play)
             self._xml(200, descriptors.soap_response("Play", "AVTransport"))
         elif "Stop" in action:
             self._xml(200, descriptors.soap_response("Stop", "AVTransport"))
@@ -282,11 +320,7 @@ class UPnPHandler(BaseHTTPRequestHandler):
         if is_new:
             log.debug("SUBSCRIBE from %s (SID=%s)", callback_url, sid)
             # UPnP spec: send initial event with current state (SEQ=0)
-            threading.Thread(
-                target=_send_notify,
-                args=(callback_url, sid),
-                daemon=True,
-            ).start()
+            cls._submit_callback(_send_notify, callback_url, sid)
 
         self.send_response(200)
         self.send_header("SID", sid)
@@ -322,7 +356,7 @@ class UPnPHandler(BaseHTTPRequestHandler):
                 time.sleep(1)
                 cls._notify_stopped()
 
-            threading.Thread(target=_delayed_stop, daemon=True).start()
+            cls._submit_callback(_delayed_stop)
         self._xml(200, descriptors.soap_response("SetAVTransportURI", "AVTransport"))
 
     @classmethod
@@ -332,11 +366,7 @@ class UPnPHandler(BaseHTTPRequestHandler):
             _prune_subscribers_locked(cls._subscribers)
             subs = dict(cls._subscribers)
         for sid, (url, _expiry) in subs.items():
-            threading.Thread(
-                target=_send_notify,
-                args=(url, sid),
-                daemon=True,
-            ).start()
+            cls._submit_callback(_send_notify, url, sid)
 
     def _refuse(self, code: int, reason: str) -> None:
         log.debug("Refusing %s %s: %s", self.command, self.path, reason)
@@ -369,6 +399,9 @@ def make_upnp_handler(
             "_captured": False,
             "_subscribers": {},
             "_subscribers_lock": threading.Lock(),
+            "_callback_executor": None,
+            "_executor_lock": threading.Lock(),
+            "_executor_closed": False,
         },
     )
 
