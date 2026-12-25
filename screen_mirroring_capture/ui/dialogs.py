@@ -39,6 +39,7 @@ from .theme import (
     ACCENT,
     BG_SURFACE,
     ERROR,
+    SUCCESS,
     TEXT_PRIMARY,
     TEXT_SECONDARY,
     WARNING,
@@ -659,3 +660,105 @@ class _PlayerEditDialog(FramelessDialog):
             self._icon_edit.text().strip(),
         )
         self.accept()
+
+
+# ── Diagnostics Dialog ───────────────────────────────────────
+
+
+class DiagnosticsDialog(FramelessDialog):
+    """Lightweight frameless dialog displaying LAN discovery & environment self-checks."""
+
+    def __init__(self, report, *, on_export=None, parent: QWidget | None = None):
+        super().__init__("网络与环境自检", parent, resizable=False)
+        self._on_export = on_export
+        self.setMinimumWidth(460)
+        self.setMaximumWidth(520)
+
+        lay = QVBoxLayout(self.body_widget)
+        lay.setContentsMargins(16, 12, 16, 14)
+        lay.setSpacing(10)
+
+        counts = report.summary_counts()
+        summary = QLabel(
+            f"监听网卡：{report.bind_ip or '自动检测'}   ·   "
+            f"正常 {counts['ok']} / 警告 {counts['warn']} / 异常 {counts['error']}",
+            self.body_widget,
+        )
+        summary.setFont(ui_font(9.0, bold=True))
+        summary.setStyleSheet(f"color: {TEXT_PRIMARY}; background: transparent;")
+        lay.addWidget(summary)
+
+        scroll = QScrollArea(self.body_widget)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.NoFrame)
+        scroll.setMaximumHeight(320)
+        scroll.setStyleSheet("background: transparent;")
+        install_overlay_scrollbar(scroll)
+
+        container = QWidget(scroll)
+        container.setStyleSheet("background: transparent;")
+        list_lay = QVBoxLayout(container)
+        list_lay.setContentsMargins(0, 0, 4, 0)
+        list_lay.setSpacing(6)
+
+        status_meta = {
+            "ok": ("正常", SUCCESS),
+            "warn": ("警告", WARNING),
+            "error": ("异常", ERROR),
+        }
+        for item in report.items:
+            card = CardFrame(container)
+            card_lay = QVBoxLayout(card)
+            card_lay.setContentsMargins(10, 8, 10, 8)
+            card_lay.setSpacing(3)
+
+            head = QHBoxLayout()
+            head.setSpacing(6)
+            lbl_name = QLabel(item.name, card)
+            lbl_name.setFont(ui_font(9.0, bold=True))
+            lbl_name.setStyleSheet(f"color: {TEXT_PRIMARY}; background: transparent;")
+            head.addWidget(lbl_name)
+            head.addStretch(1)
+
+            tag_text, tag_color = status_meta.get(item.status, (item.status, TEXT_SECONDARY))
+            lbl_tag = QLabel(tag_text, card)
+            lbl_tag.setFont(ui_font(8.5, bold=True))
+            lbl_tag.setStyleSheet(f"color: {tag_color}; background: transparent;")
+            head.addWidget(lbl_tag)
+            card_lay.addLayout(head)
+
+            lbl_detail = QLabel(item.detail, card)
+            lbl_detail.setWordWrap(True)
+            lbl_detail.setFont(ui_font(8.5))
+            lbl_detail.setStyleSheet(f"color: {TEXT_SECONDARY}; background: transparent;")
+            card_lay.addWidget(lbl_detail)
+
+            if item.suggestion:
+                lbl_sug = QLabel(f"建议：{item.suggestion}", card)
+                lbl_sug.setWordWrap(True)
+                lbl_sug.setFont(ui_font(8.5))
+                lbl_sug.setStyleSheet(f"color: {ACCENT}; background: transparent;")
+                card_lay.addWidget(lbl_sug)
+
+            list_lay.addWidget(card)
+
+        list_lay.addStretch(1)
+        scroll.setWidget(container)
+        lay.addWidget(scroll)
+
+        footer = QHBoxLayout()
+        footer.addStretch(1)
+        if on_export is not None:
+            btn_export = RoundButton("导出脱敏诊断包", variant="subtle", parent=self.body_widget)
+            btn_export.clicked.connect(self._handle_export)
+            footer.addWidget(btn_export)
+        btn_close = RoundButton("关闭", variant="primary", parent=self.body_widget)
+        btn_close.clicked.connect(self.accept)
+        footer.addWidget(btn_close)
+        lay.addLayout(footer)
+
+        self.adjustSize()
+
+    def _handle_export(self) -> None:
+        if callable(self._on_export):
+            self._on_export()

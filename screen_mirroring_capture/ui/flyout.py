@@ -279,6 +279,27 @@ class SettingsFlyout(QFrame):
         r_tray.clicked.connect(lambda: self._sync_toggle("minimize_to_tray", "toggle_minimize_to_tray", r_tray.is_checked))
         outer.addWidget(r_tray)
 
+        add_sep()
+
+        # 5. Diagnostics & redacted export
+        r_diag = _FlyoutRow(
+            "运行网络自检",
+            chevron=True,
+            tooltip="检测 UDP 1900 / mDNS / 协议端口占用、VPN 虚拟网卡与 FFmpeg 环境",
+            parent=self,
+        )
+        r_diag.clicked.connect(lambda: self._run_and_close("run_diagnostics"))
+        outer.addWidget(r_diag)
+
+        r_export = _FlyoutRow(
+            "导出脱敏诊断包",
+            chevron=True,
+            tooltip="导出已抹除鉴权参数的自检报告、配置、历史与日志 (.zip)",
+            parent=self,
+        )
+        r_export.clicked.connect(lambda: self._run_and_close("export_diagnostics"))
+        outer.addWidget(r_export)
+
         self.adjustSize()
 
     def _run_and_close(self, key: str) -> None:

@@ -87,7 +87,35 @@ examples:
         action="store_true",
         help="launch PySide6 graphical interface",
     )
+    parser.add_argument(
+        "--diagnose",
+        action="store_true",
+        help="run LAN discovery and environment self-diagnostics",
+    )
+    parser.add_argument(
+        "--export-diagnostics",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="PATH",
+        help="export a redacted diagnostics .zip bundle (optional output path)",
+    )
     args = parser.parse_args()
+
+    if args.diagnose:
+        from screen_mirroring_capture.diagnostics import run_diagnostics
+
+        report = run_diagnostics()
+        print(report.format_text())
+        if args.export_diagnostics is None:
+            return
+
+    if args.export_diagnostics is not None:
+        from screen_mirroring_capture.diagnostics import export_diagnostics_bundle
+
+        out_path = export_diagnostics_bundle(args.export_diagnostics or None)
+        print(f"已导出脱敏诊断包：{out_path}")
+        return
 
     if args.gui:
         from screen_mirroring_capture.ui.main_window import main as run_gui

@@ -80,7 +80,15 @@ from .controls import (
     StreamInfoBar,
     ToastOverlay,
 )
-from .dialogs import PortsDialog, RecordDialog, _PlayerEditDialog, ask_text, ask_yes_no, show_notice
+from .dialogs import (
+    DiagnosticsDialog,
+    PortsDialog,
+    RecordDialog,
+    _PlayerEditDialog,
+    ask_text,
+    ask_yes_no,
+    show_notice,
+)
 from .flyout import SettingsFlyout, _clamp_to_screen
 from .frameless import FramelessWindow, GlobalInteractionFilter
 from .log_panel import LogPanel, QtLogHandler
@@ -716,6 +724,8 @@ class MainWindow(FramelessWindow):
             "browse_audio_dir": self._browse_audio_dir,
             "toggle_verbose": self._toggle_verbose,
             "toggle_minimize_to_tray": lambda v: self._set_cfg("minimize_to_tray", bool(v)),
+            "run_diagnostics": self._run_diagnostics_dialog,
+            "export_diagnostics": self._export_diagnostics_bundle,
         }
 
         fly = SettingsFlyout(callbacks, state, self)
@@ -728,6 +738,45 @@ class MainWindow(FramelessWindow):
     def _on_flyout_closed(self) -> None:
         self._last_flyout_close_ms = time.monotonic() * 1000.0
         self._flyout = None
+
+    def _run_diagnostics_dialog(self) -> None:
+        from ..diagnostics import run_diagnostics
+
+        report = run_diagnostics(self._config, bind_ip=self._bind_ip)
+        dlg = DiagnosticsDialog(
+            report,
+            on_export=lambda: self._export_diagnostics_bundle(report=report),
+            parent=self,
+        )
+        dlg.exec()
+
+    def _export_diagnostics_bundle(self, *, report=None) -> None:
+        from ..diagnostics import export_diagnostics_bundle
+
+        default_name = f"diagnostics_{datetime.now().strftime('%Y%m%d_%H%M%S')}.zip"
+        default_path = str(LOG_DIR / default_name)
+        with suspend_crash_faulthandler():
+            chosen, _ = QFileDialog.getSaveFileName(
+                self,
+                "导出脱敏诊断包",
+                default_path,
+                "诊断压缩包 (*.zip)",
+            )
+        if not chosen:
+            return
+        try:
+            flush_storage()
+            out_path = export_diagnostics_bundle(
+                chosen,
+                config=self._config,
+                history=self._history_records,
+                report=report,
+            )
+        except Exception as exc:
+            log.warning("导出脱敏诊断包失败: %s", exc)
+            show_notice(self, "导出失败", f"无法导出脱敏诊断包：{exc}", kind="error")
+            return
+        self._toast.show_message(f"已导出脱敏诊断包：{out_path.name}")
 
     def _set_cfg(self, key: str, value) -> None:
         self._config[key] = value

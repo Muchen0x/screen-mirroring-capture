@@ -20,6 +20,8 @@
 | `--duration HH:MM:SS` | 录制时长（ffmpeg 格式），如 `01:00:00` |
 | `-v` / `--verbose` | 启用调试日志 |
 | `--gui` | 启动图形界面 |
+| `--diagnose` | 运行局域网发现与运行环境自检（UDP 1900 / mDNS / 协议端口 / VPN 虚拟网卡 / FFmpeg） |
+| `--export-diagnostics [PATH]` | 一键导出脱敏诊断包（`.zip`，自动抹除 URL/日志中的鉴权参数） |
 
 ## 安装命令
 

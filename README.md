@@ -237,6 +237,7 @@ screen-mirroring-capture/
 │   ├── ui/                 # PySide6 桌面工作台界面（主窗、磁吸队列窗、设置浮层、对话框等）
 │   ├── services/           # 无 UI 依赖的业务服务层（播放器、录制器、流探测）
 │   ├── storage.py          # 配置、历史记录、日志与崩溃转储管理
+│   ├── diagnostics.py      # 局域网发现自诊断与脱敏诊断包导出
 │   ├── media.py            # ffprobe 流信息解析与 ffmpeg 录制命令构建
 │   ├── airplay.py          # AirPlay 接收器
 │   ├── cast.py             # Google Cast 接收器
@@ -297,6 +298,7 @@ screen-mirroring-capture 通过以下方式工作：
 
 ### 为什么捕获不到 URL？
 
+- 运行一键自检定位问题：`python -m screen_mirroring_capture --diagnose`（或在 GUI 右上角「☰ 更多」菜单中点击「运行网络自检」/「导出脱敏诊断包」）
 - 确保设备和手机在同一局域网
 - 检查防火墙是否阻止了端口通信
 - 尝试禁用其他协议，仅使用特定协议
