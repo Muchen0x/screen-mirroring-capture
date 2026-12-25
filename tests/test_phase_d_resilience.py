@@ -5,6 +5,7 @@ from __future__ import annotations
 import faulthandler
 import io
 import json
+import logging
 import os
 import socket
 import subprocess
@@ -17,7 +18,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from screen_mirroring_capture import storage
+import screen_mirroring_capture as smc
+from screen_mirroring_capture import media, storage
 from screen_mirroring_capture.__main__ import _graceful_stop_ffmpeg, _record
 from screen_mirroring_capture.single_instance import SingleInstance
 from screen_mirroring_capture.ssdp import SSDPAdvertiser
@@ -384,6 +386,103 @@ class TestConfigResilience(unittest.TestCase):
                 cfg_missing = storage._load_config()
             self.assertIsInstance(cfg_missing["players"], dict)
             self.assertGreater(len(cfg_missing["players"]), 0)
+
+
+class TestStage14To16Resilience(unittest.TestCase):
+    """Tests for capture on_started, lazy Tk decoupling, chunked tail logs, and media debug logging."""
+
+    def test_capture_on_started_fires_only_on_bind_success(self) -> None:
+        started_events: list[tuple[str, list[str]]] = []
+        stop_ev = threading.Event()
+
+        def on_started(ip: str, protos: list[str]) -> None:
+            started_events.append((ip, protos))
+            stop_ev.set()
+
+        # Pick an ephemeral free TCP port for DLNA
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            free_port = s.getsockname()[1]
+
+        with mock.patch.object(smc, "SSDPAdvertiser") as mock_ssdp:
+            mock_ssdp.return_value.error = None
+            smc.capture(
+                name="UnitTestTV",
+                port=free_port,
+                protocols=["dlna"],
+                bind_ip="127.0.0.1",
+                stop_event=stop_ev,
+                on_started=on_started,
+            )
+
+        self.assertEqual(started_events, [("127.0.0.1", ["dlna"])])
+
+        # When all protocols fail to bind, RuntimeError is raised and on_started must NOT be called
+        failed_events: list[tuple[str, list[str]]] = []
+        with mock.patch.object(smc, "ReceiverHTTPServer", side_effect=OSError(10048, "in use")):
+            with self.assertRaises(RuntimeError):
+                smc.capture(
+                    name="UnitTestTV",
+                    port=free_port,
+                    protocols=["dlna"],
+                    bind_ip="127.0.0.1",
+                    stop_event=threading.Event(),
+                    on_started=lambda ip, p: failed_events.append((ip, p)),
+                )
+        self.assertEqual(failed_events, [])
+
+    def test_gui_default_import_does_not_load_tkinter(self) -> None:
+        code = (
+            "import sys\n"
+            "import screen_mirroring_capture.gui as g\n"
+            "assert callable(g.run)\n"
+            "assert callable(g._parse_port)\n"
+            "forbidden = ('tkinter', 'screen_mirroring_capture.gui_tk', "
+            "'screen_mirroring_capture.dialogs', 'screen_mirroring_capture.widgets')\n"
+            "loaded = [m for m in forbidden if m in sys.modules]\n"
+            "assert not loaded, f'unexpected legacy modules loaded: {loaded}'\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
+
+    def test_load_recent_logs_chunked_tail_read(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log_dir = Path(tmp) / "logs"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            history_file = log_dir / "history.log"
+
+            # Empty file
+            history_file.write_bytes(b"")
+            with mock.patch.object(storage, "LOG_DIR", log_dir):
+                self.assertEqual(storage._load_recent_logs(10, _chunk_size=64), [])
+
+            # Multi-chunk UTF-8 file with Chinese text and CRLF line endings
+            all_lines = [f"2026-12-26 日志行-{i:04d} 中文内容验证" for i in range(400)]
+            history_file.write_bytes(("\r\n".join(all_lines) + "\r\n").encode("utf-8"))
+
+            with mock.patch.object(storage, "LOG_DIR", log_dir):
+                tail10 = storage._load_recent_logs(10, _chunk_size=128)
+                self.assertEqual(tail10, all_lines[-10:])
+                # Requesting more lines than exist returns all lines cleanly
+                all_read = storage._load_recent_logs(500, _chunk_size=256)
+                self.assertEqual(all_read, all_lines)
+
+    def test_media_probe_logs_debug_on_exception(self) -> None:
+        with (
+            mock.patch.object(media, "_find_tool", return_value="ffprobe"),
+            mock.patch.object(media.subprocess, "run", side_effect=RuntimeError("probe crash")),
+            self.assertLogs(media.log, level=logging.DEBUG) as cm,
+        ):
+            self.assertEqual(media._get_duration(_stream("a.m3u8")), (None, "未知"))
+            self.assertEqual(media._get_stream_info(_stream("a.m3u8")), {})
+        joined = "\n".join(cm.output)
+        self.assertIn("_get_duration failed", joined)
+        self.assertIn("_get_stream_info failed", joined)
 
 
 if __name__ == "__main__":

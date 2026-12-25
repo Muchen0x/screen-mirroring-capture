@@ -11,6 +11,10 @@ dependencies = [
     "protobuf>=4.25.0",
     "cryptography>=41.0.0",
     "PySide6-Essentials>=6.7.0",
+]
+
+[project.optional-dependencies]
+legacy-tk = [
     "pywin32>=306; sys_platform == 'win32'",
 ]
 authors = [{ name = "Muchen" }]

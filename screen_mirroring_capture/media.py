@@ -121,7 +121,7 @@ def _get_duration(url: str) -> tuple[float | None, str]:
                 return duration, _format_duration(duration)
             return None, "直播中"
     except Exception:
-        pass
+        log.debug("ffprobe _get_duration failed for %s", url, exc_info=True)
     return None, "未知"
 
 
@@ -206,7 +206,7 @@ def _get_stream_info(url: str) -> dict:
         if result.returncode == 0:
             return json.loads(result.stdout)
     except Exception:
-        pass
+        log.debug("ffprobe _get_stream_info failed for %s", url, exc_info=True)
     return {}
 
 

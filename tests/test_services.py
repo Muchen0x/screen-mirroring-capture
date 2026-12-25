@@ -187,6 +187,77 @@ class TestPlayerService(unittest.TestCase):
             svc.stop_all()
             svc.cleanup_playlist()
 
+    def test_mpv_ipc_append_timeout_and_error_fallback_respawns_player(self) -> None:
+        import time
+
+        spawned: list[list[str]] = []
+        procs: list[_FakePlayerProc] = []
+
+        def fake_popen(cmd, **_kwargs):
+            spawned.append(list(cmd))
+            p = _FakePlayerProc(exit_code=None)
+            procs.append(p)
+            return p
+
+        svc = PlayerService(
+            popen_fn=fake_popen,
+            find_executable_fn=lambda p: p,
+            log_stderr_fn=lambda _p, _t: None,
+        )
+        cfg = {
+            "players": {"MPV": {"path": r"C:\tools\mpv.exe", "protocol": "auto", "manual_protocol": "auto"}},
+            "mpv_ipc_mode": "append-play",
+        }
+        url1 = _stream("s1.m3u8")
+        url2 = _stream("s2.m3u8")
+        url3 = _stream("s3.m3u8")
+        release_hung = threading.Event()
+        try:
+            self.assertTrue(svc.launch(cfg, "MPV", url1, [{"url": url1}], manual=False))
+            self.assertEqual(len(spawned), 1)
+
+            # 1) Hung named pipe times out quickly, returns False, and launch() falls back to respawn
+            def hung_writer(_pipe_path: str, _payload: bytes) -> None:
+                release_hung.wait(timeout=2.0)
+
+            with (
+                mock.patch("screen_mirroring_capture.services.player_service.sys.platform", "win32"),
+                mock.patch.object(svc, "MPV_IPC_TIMEOUT_SEC", 0.05),
+                mock.patch.object(svc, "_write_mpv_pipe", side_effect=hung_writer),
+            ):
+                t0 = time.monotonic()
+                self.assertFalse(svc.mpv_ipc_append(url2, "append-play"))
+                self.assertLess(time.monotonic() - t0, 0.35)
+
+                # Calling launch() with the same hung pipe must fall back to stop_all + respawn
+                self.assertTrue(svc.launch(cfg, "MPV", url2, [{"url": url1}, {"url": url2}], manual=False))
+                self.assertEqual(len(spawned), 2)
+                self.assertTrue(procs[0].terminated)
+
+            # 2) Pipe OSError also returns False and triggers fallback respawn
+            with (
+                mock.patch("screen_mirroring_capture.services.player_service.sys.platform", "win32"),
+                mock.patch.object(svc, "_write_mpv_pipe", side_effect=OSError("broken pipe")),
+            ):
+                self.assertTrue(svc.launch(cfg, "MPV", url3, [{"url": url3}], manual=False))
+                self.assertEqual(len(spawned), 3)
+                self.assertTrue(procs[1].terminated)
+
+            # 3) Fast successful IPC write returns True and avoids respawn
+            written: list[tuple[str, bytes]] = []
+            with (
+                mock.patch("screen_mirroring_capture.services.player_service.sys.platform", "win32"),
+                mock.patch.object(svc, "_write_mpv_pipe", side_effect=lambda p, b: written.append((p, b))),
+            ):
+                self.assertTrue(svc.launch(cfg, "MPV", url3, [{"url": url3}], manual=False))
+                self.assertEqual(len(spawned), 3)
+                self.assertEqual(len(written), 1)
+                self.assertIn(url3.encode("utf-8"), written[0][1])
+        finally:
+            release_hung.set()
+            svc.stop_all()
+            svc.cleanup_playlist()
+
     def test_debounce_helpers(self) -> None:
         svc = PlayerService()
         cfg = {"manual_click_debounce": 9.9}  # ignored: fixed MANUAL_CLICK_DEBOUNCE_SEC

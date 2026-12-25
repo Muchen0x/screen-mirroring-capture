@@ -236,18 +236,39 @@ class PlayerService:
             self.ipc_pipe = ""
             self.player_proc = None
 
-    def mpv_ipc_append(self, url: str, mode: str) -> bool:
+    # Bounded timeout (seconds) for mpv named-pipe IPC writes so a hung player
+    # never stalls the UI thread while preserving synchronous False fallback.
+    MPV_IPC_TIMEOUT_SEC = 0.4
+
+    @staticmethod
+    def _write_mpv_pipe(pipe_path: str, payload: bytes) -> None:
+        with open(pipe_path, "r+b", buffering=0) as fh:
+            fh.write(payload)
+            fh.flush()
+
+    def mpv_ipc_append(self, url: str, mode: str, *, timeout: float | None = None) -> bool:
         if sys.platform != "win32" or not self.ipc_pipe:
             return False
         pipe_path = fr"\\.\pipe\{self.ipc_pipe}"
         payload = json.dumps({"command": ["loadfile", url, mode]}, ensure_ascii=False).encode("utf-8") + b"\n"
-        try:
-            with open(pipe_path, "r+b", buffering=0) as fh:
-                fh.write(payload)
-                fh.flush()
-            return True
-        except Exception:
+        wait_sec = self.MPV_IPC_TIMEOUT_SEC if timeout is None else max(0.01, float(timeout))
+        done = threading.Event()
+        ok_box = [False]
+
+        def _writer() -> None:
+            try:
+                self._write_mpv_pipe(pipe_path, payload)
+                ok_box[0] = True
+            except Exception:
+                log.debug("mpv IPC 写入失败 (%s)", pipe_path, exc_info=True)
+            finally:
+                done.set()
+
+        threading.Thread(target=_writer, daemon=True).start()
+        if not done.wait(timeout=wait_sec):
+            log.warning("mpv IPC 写入超时 (%.0f ms)，回退到重新启动播放器", wait_sec * 1000)
             return False
+        return ok_box[0]
 
     def launch(
         self,

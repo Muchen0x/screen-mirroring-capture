@@ -1384,9 +1384,13 @@ class MainWindow(FramelessWindow):
             stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
             audio_output = str(Path(folder) / f"airplay_audio_{stamp}.aac")
 
-        self._refresh_adapters_data()
-        bind_ip = self._bind_ip or get_lan_ip()
-        log.info("启动监听：设备=%s  IP=%s  协议=%s", self._device_name, bind_ip, ",".join(protos))
+        explicit_bind_ip = self._bind_ip or None
+        log.info(
+            "启动监听：设备=%s  IP=%s  协议=%s",
+            self._device_name,
+            explicit_bind_ip or "自动检测",
+            ",".join(protos),
+        )
 
         self._stop_event.clear()
         self._start_error = ""
@@ -1400,7 +1404,6 @@ class MainWindow(FramelessWindow):
 
         ports = dict(self._proto_ports)
         device_name = self._device_name
-        explicit_bind_ip = self._bind_ip or None
         dlna_port = ports.get("dlna", _DEFAULT_PORTS["dlna"])
         airplay_port = ports.get("airplay", _DEFAULT_PORTS["airplay"])
         cast_port = ports.get("cast", _DEFAULT_PORTS["cast"])
@@ -1410,7 +1413,15 @@ class MainWindow(FramelessWindow):
                 def on_url(url: str) -> None:
                     self._bridge.urlCaptured.emit(url)
 
-                self._bridge.captureReady.emit(bind_ip)
+                def on_started(bound_ip: str, started_protos: list[str]) -> None:
+                    log.info(
+                        "监听已就绪：设备=%s  IP=%s  协议=%s",
+                        device_name,
+                        bound_ip,
+                        ",".join(started_protos),
+                    )
+                    self._bridge.captureReady.emit(bound_ip)
+
                 capture(
                     name=device_name,
                     port=dlna_port,
@@ -1420,6 +1431,7 @@ class MainWindow(FramelessWindow):
                     bind_ip=explicit_bind_ip,
                     stop_event=self._stop_event,
                     on_url=on_url,
+                    on_started=on_started,
                     audio_output=audio_output,
                     continuous=self._continuous_event.is_set,
                 )

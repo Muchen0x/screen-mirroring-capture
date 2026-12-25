@@ -1629,6 +1629,77 @@ class TestPhaseBPolishAndResilience(unittest.TestCase):
                 fake_manual_proc.terminate.assert_not_called()
                 fake_manual_proc.kill.assert_not_called()
 
+    def test_start_capture_no_false_running_flash_on_bind_failure(self) -> None:
+        """Port bind failure never flashes StartButton to 'running' and does not call get_lan_ip on UI thread."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            observed_modes: list[str] = []
+
+            with (
+                mock.patch.object(storage, "CONFIG_FILE", tmp_path / "config.json"),
+                mock.patch.object(storage, "HISTORY_FILE", tmp_path / "history.json"),
+                mock.patch.object(storage, "LOG_DIR", tmp_path / "logs"),
+                mock.patch("screen_mirroring_capture.ui.main_window.MainWindow._probe_url_async"),
+                mock.patch.object(QApplication, "quit"),
+                mock.patch(
+                    "screen_mirroring_capture.ui.main_window.capture",
+                    side_effect=RuntimeError("所有协议都启动失败 — DLNA（端口 9090）端口已被占用"),
+                ),
+            ):
+                w = MainWindow()
+                orig_set_mode = w._start_btn.set_mode
+
+                def record_mode(mode: str) -> None:
+                    observed_modes.append(mode)
+                    orig_set_mode(mode)
+
+                with (
+                    mock.patch.object(w._start_btn, "set_mode", side_effect=record_mode),
+                    mock.patch("screen_mirroring_capture.ui.main_window.get_lan_ip") as spy_lan_ip,
+                ):
+                    w._start_capture()
+                    assert w._capture_thread is not None
+                    w._capture_thread.join(timeout=3.0)
+                    QCoreApplication.processEvents()
+
+                    spy_lan_ip.assert_not_called()
+                    self.assertNotIn("running", observed_modes)
+                    self.assertEqual(observed_modes[0], "working")
+                    self.assertEqual(observed_modes[-1], "idle")
+                    self.assertIn("端口已被占用", w._start_error)
+
+                # When capture invokes on_started, StartButton transitions to 'running' with bound IP
+                observed_modes.clear()
+                ready_seen = threading.Event()
+
+                def fake_capture_ok(**kwargs):
+                    on_started = kwargs.get("on_started")
+                    assert callable(on_started)
+                    on_started("192.168.1.99", ["dlna"])
+                    ready_seen.wait(timeout=1.0)
+                    return None
+
+                with (
+                    mock.patch("screen_mirroring_capture.ui.main_window.capture", side_effect=fake_capture_ok),
+                    mock.patch.object(w._start_btn, "set_mode", side_effect=record_mode),
+                ):
+                    w._start_capture()
+                    for _ in range(50):
+                        QCoreApplication.processEvents()
+                        if "running" in observed_modes:
+                            break
+                        threading.Event().wait(0.01)
+                    self.assertIn("running", observed_modes)
+                    self.assertEqual(w._active_bind_ip, "192.168.1.99")
+                    ready_seen.set()
+                    assert w._capture_thread is not None
+                    w._capture_thread.join(timeout=3.0)
+                    QCoreApplication.processEvents()
+
+                w._quitting = True
+                w.close()
+                QCoreApplication.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()

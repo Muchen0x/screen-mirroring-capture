@@ -85,7 +85,7 @@ examples:
     parser.add_argument(
         "--gui",
         action="store_true",
-        help="launch graphical interface (tkinter)",
+        help="launch graphical interface",
     )
     args = parser.parse_args()
 

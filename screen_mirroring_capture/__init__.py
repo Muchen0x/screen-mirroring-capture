@@ -72,6 +72,7 @@ def capture(
     cast_port: int = 8009,
     on_url: Callable[[str], None] | None = None,
     on_play: Callable[[], None] | None = None,
+    on_started: Callable[[str, list[str]], None] | None = None,
     protocols: list[str] | None = None,
     audio_output: str | None = None,
     audio_duration: float | None = None,
@@ -88,6 +89,8 @@ def capture(
         cast_port: Google Cast port (default: 8009).
         on_url: Optional callback fired when a URL is captured.
         on_play: Optional callback fired when a Play command is received.
+        on_started: Optional callback fired once at least one protocol has bound
+                    and started, receiving ``(local_ip, started_protocols)``.
         protocols: List of protocols to enable. Defaults to all:
                    ``["dlna", "airplay", "cast"]``.
         audio_output: Path of the ``.aac`` file to write AirPlay audio to.
@@ -232,6 +235,12 @@ def capture(
     if not started:
         detail = "；".join(errors.values()) or "未知原因"
         raise RuntimeError(f"所有协议都启动失败 — {detail}")
+
+    if on_started is not None:
+        try:
+            on_started(local_ip, list(started))
+        except Exception:
+            log.debug("on_started callback raised", exc_info=True)
 
     enabled = ", ".join(p.upper() for p in started)
     print(f"\n  Protocols: {enabled}", file=sys.stderr)

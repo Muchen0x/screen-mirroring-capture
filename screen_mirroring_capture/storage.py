@@ -367,15 +367,34 @@ def _mark_history_record(url: str, output_path: str) -> None:
         _save_history(records)
 
 
-def _load_recent_logs(max_lines: int = 200) -> list[str]:
-    """Load recent log lines from history.log file."""
+def _load_recent_logs(max_lines: int = 200, *, _chunk_size: int = 8192) -> list[str]:
+    """Load up to *max_lines* trailing log lines from history.log via reverse chunked seeks."""
+    if max_lines <= 0:
+        return []
     try:
         history_file = LOG_DIR / "history.log"
-        if history_file.exists():
-            lines = history_file.read_text(encoding="utf-8").splitlines()
-            return lines[-max_lines:]
+        if not history_file.exists():
+            return []
+        with open(history_file, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            pos = fh.tell()
+            if pos == 0:
+                return []
+            chunks: list[bytes] = []
+            newline_count = 0
+            target_newlines = max_lines + 1
+            while pos > 0 and newline_count < target_newlines:
+                read_size = min(_chunk_size, pos)
+                pos -= read_size
+                fh.seek(pos)
+                data = fh.read(read_size)
+                chunks.append(data)
+                newline_count += data.count(b"\n")
+            tail_bytes = b"".join(reversed(chunks))
+        text = tail_bytes.decode("utf-8", errors="replace")
+        return text.splitlines()[-max_lines:]
     except Exception:
-        pass
+        log.debug("Failed to load recent logs", exc_info=True)
     return []
 
 
