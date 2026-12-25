@@ -53,18 +53,31 @@ def _color_for_kind(kind: str, msg: str = "") -> QColor:
 
 class _LogBridge(QObject):
     recordEmitted = Signal(str, str)  # (formatted_msg, kind)
+    batchEmitted = Signal(list)       # list[tuple[str, str]]
 
 
 class QtLogHandler(logging.Handler):
-    """Thread-safe logging handler with persistent file handle and Qt signal bridge."""
+    """Thread-safe logging handler with persistent file handle and batched UI dispatch."""
 
-    def __init__(self) -> None:
+    FLUSH_INTERVAL_MS = 200
+
+    def __init__(self, *, flush_interval_ms: int = FLUSH_INTERVAL_MS) -> None:
         super().__init__()
         self.bridge = _LogBridge()
+        self._flush_interval_sec = max(0.01, flush_interval_ms / 1000.0)
         self._file_lock = threading.Lock()
+        self._buf_lock = threading.Lock()
+        self._pending: list[tuple[str, str]] = []
+        self._flush_timer: threading.Timer | None = None
+        self._closed = False
         self._fh: TextIO | None = None
         LOG_DIR.mkdir(parents=True, exist_ok=True)
         self.log_file = LOG_DIR / f"session_{datetime.now().strftime('%Y-%m-%d_%H-%M-%S')}.log"
+
+    def _cancel_timer_locked(self) -> None:
+        if self._flush_timer is not None:
+            self._flush_timer.cancel()
+            self._flush_timer = None
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
@@ -75,9 +88,39 @@ class QtLogHandler(logging.Handler):
                 msg = msg[:8192] + "\n...(日志过长已截断)"
             kind = _classify_level(msg, record.levelno)
             self._append_file(msg)
-            self.bridge.recordEmitted.emit(msg, kind)
+            urgent = record.levelno >= logging.WARNING
+            batch_to_emit: list[tuple[str, str]] | None = None
+            with self._buf_lock:
+                if self._closed:
+                    return
+                self._pending.append((msg, kind))
+                if urgent:
+                    self._cancel_timer_locked()
+                    batch_to_emit = self._pending
+                    self._pending = []
+                elif self._flush_timer is None:
+                    timer = threading.Timer(self._flush_interval_sec, self.flush_ui)
+                    timer.daemon = True
+                    self._flush_timer = timer
+                    timer.start()
+            if batch_to_emit:
+                self.bridge.batchEmitted.emit(batch_to_emit)
         except Exception:
             pass
+
+    def flush_ui(self) -> int:
+        """Immediately dispatch any buffered UI log records as a single batch."""
+        with self._buf_lock:
+            self._cancel_timer_locked()
+            if not self._pending:
+                return 0
+            batch = self._pending
+            self._pending = []
+        try:
+            self.bridge.batchEmitted.emit(batch)
+        except Exception:
+            pass
+        return len(batch)
 
     def _close_handle_locked(self) -> None:
         if self._fh is not None:
@@ -105,6 +148,10 @@ class QtLogHandler(logging.Handler):
             return candidate
 
     def close(self) -> None:
+        with self._buf_lock:
+            self._closed = True
+            self._cancel_timer_locked()
+            self._pending.clear()
         with self._file_lock:
             self._close_handle_locked()
         super().close()
@@ -137,6 +184,16 @@ class LogPanel(QWidget):
         self._current_entries: deque[tuple[str, str]] = deque(maxlen=self.MAX_LINES)
         self._history_entries: list[tuple[str, str]] = []
         self._counts = {"ERROR": 0, "WARNING": 0, "INFO": 0}
+        self._formats: dict[str, QTextCharFormat] = {}
+        for key, color_hex in (
+            ("ERROR", ERROR),
+            ("WARNING", WARNING),
+            ("DEBUG", TEXT_SECONDARY),
+            ("INFO", TEXT_PRIMARY),
+        ):
+            fmt = QTextCharFormat()
+            fmt.setForeground(QColor(color_hex))
+            self._formats[key] = fmt
 
         self._root_layout = QVBoxLayout(self)
         self._root_layout.setContentsMargins(5, 4, 5, 5)
@@ -215,19 +272,37 @@ class LogPanel(QWidget):
     def current_tab(self) -> str:
         return self._tab
 
+    def _format_for(self, kind: str, msg: str = "") -> QTextCharFormat:
+        if kind == "ERROR":
+            return self._formats["ERROR"]
+        if kind == "WARNING":
+            return self._formats["WARNING"]
+        if "[DEBUG]" in msg:
+            return self._formats["DEBUG"]
+        return self._formats["INFO"]
+
     def append_current(self, msg: str, kind: str) -> None:
-        if len(self._current_entries) == self._current_entries.maxlen:
-            _, oldest_kind = self._current_entries[0]
-            if oldest_kind in self._counts and self._counts[oldest_kind] > 0:
-                self._counts[oldest_kind] -= 1
-        self._current_entries.append((msg, kind))
-        if kind in self._counts:
-            self._counts[kind] += 1
+        self.append_batch([(msg, kind)])
+
+    def append_batch(self, batch: list[tuple[str, str]]) -> None:
+        if not batch:
+            return
+        visible: list[tuple[str, str]] = []
+        for msg, kind in batch:
+            if len(self._current_entries) == self._current_entries.maxlen:
+                _, oldest_kind = self._current_entries[0]
+                if oldest_kind in self._counts and self._counts[oldest_kind] > 0:
+                    self._counts[oldest_kind] -= 1
+            self._current_entries.append((msg, kind))
+            if kind in self._counts:
+                self._counts[kind] += 1
+            if self._tab == "current" and (self._active_filter is None or self._active_filter == kind):
+                visible.append((msg, kind))
 
         if self._tab == "current":
             self._badges.set_counts(self._counts["ERROR"], self._counts["WARNING"], self._counts["INFO"])
-            if self._active_filter is None or self._active_filter == kind:
-                self._append_line_to_view(msg, kind)
+            if visible:
+                self._append_lines_to_view(visible)
 
     def clear_active_view(self, current_log_file: Path | None) -> None:
         if self._tab == "current":
@@ -274,9 +349,7 @@ class LogPanel(QWidget):
             first = True
             for msg, kind in entries:
                 if self._active_filter is None or self._active_filter == kind:
-                    fmt = QTextCharFormat()
-                    fmt.setForeground(_color_for_kind(kind, msg))
-                    cursor.setCharFormat(fmt)
+                    cursor.setCharFormat(self._format_for(kind, msg))
                     cursor.insertText(msg if first else "\n" + msg)
                     first = False
             cursor.endEditBlock()
@@ -285,17 +358,20 @@ class LogPanel(QWidget):
         sb = self._text.verticalScrollBar()
         sb.setValue(sb.maximum())
 
-    def _append_line_to_view(self, msg: str, kind: str, *, scroll: bool = True) -> None:
+    def _append_lines_to_view(self, lines: list[tuple[str, str]], *, scroll: bool = True) -> None:
         sb = self._text.verticalScrollBar()
         at_bottom = sb.value() >= sb.maximum() - 4
         cursor = self._text.textCursor()
         cursor.movePosition(QTextCursor.End)
-        fmt = QTextCharFormat()
-        fmt.setForeground(_color_for_kind(kind, msg))
-        cursor.setCharFormat(fmt)
-        if self._text.document().characterCount() > 1:
-            cursor.insertText("\n" + msg)
-        else:
-            cursor.insertText(msg)
+        has_content = self._text.document().characterCount() > 1
+        cursor.beginEditBlock()
+        for msg, kind in lines:
+            cursor.setCharFormat(self._format_for(kind, msg))
+            cursor.insertText("\n" + msg if has_content else msg)
+            has_content = True
+        cursor.endEditBlock()
         if scroll and at_bottom:
             sb.setValue(sb.maximum())
+
+    def _append_line_to_view(self, msg: str, kind: str, *, scroll: bool = True) -> None:
+        self._append_lines_to_view([(msg, kind)], scroll=scroll)

@@ -1700,6 +1700,87 @@ class TestPhaseBPolishAndResilience(unittest.TestCase):
                 w.close()
                 QCoreApplication.processEvents()
 
+    def test_qt_log_handler_batches_info_and_flushes_warning_immediately(self) -> None:
+        """QtLogHandler coalesces INFO bursts and flushes WARNING+ immediately; LogPanel reuses formats."""
+        import logging
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log_dir = Path(tmp) / "logs"
+            batches: list[list[tuple[str, str]]] = []
+            panel = LogPanel()
+            with mock.patch("screen_mirroring_capture.ui.log_panel.LOG_DIR", log_dir):
+                handler = QtLogHandler(flush_interval_ms=120)
+                handler.bridge.batchEmitted.connect(batches.append)
+                handler.bridge.batchEmitted.connect(panel.append_batch)
+                try:
+                    # 1) Burst of INFO records is buffered, not dispatched per record
+                    for i in range(8):
+                        rec = logging.LogRecord("t", logging.INFO, __file__, 1, f"info-{i}", (), None)
+                        handler.emit(rec)
+                    QCoreApplication.processEvents()
+                    self.assertEqual(len(batches), 0)
+
+                    # After flush window, all 8 arrive as a single batch
+                    time.sleep(0.20)
+                    QCoreApplication.processEvents()
+                    self.assertEqual(len(batches), 1)
+                    self.assertEqual(len(batches[0]), 8)
+
+                    # 2) INFO followed by WARNING flushes immediately without waiting for timer
+                    handler.emit(logging.LogRecord("t", logging.INFO, __file__, 1, "pre-warn", (), None))
+                    self.assertEqual(len(batches), 1)
+                    handler.emit(logging.LogRecord("t", logging.WARNING, __file__, 1, "urgent-warn", (), None))
+                    QCoreApplication.processEvents()
+                    self.assertEqual(len(batches), 2)
+                    self.assertEqual([m for m, _ in batches[1]], ["pre-warn", "urgent-warn"])
+                    self.assertIn("urgent-warn", panel._text.toPlainText())
+
+                    # 3) Pre-built QTextCharFormat instances are reused across levels
+                    self.assertIs(panel._format_for("ERROR", "x"), panel._format_for("ERROR", "y"))
+                    self.assertIs(panel._format_for("WARNING", "x"), panel._format_for("WARNING", "y"))
+                    self.assertIs(panel._format_for("INFO", "[DEBUG] x"), panel._format_for("INFO", "[DEBUG] y"))
+                    self.assertIs(panel._format_for("INFO", "x"), panel._format_for("INFO", "y"))
+                finally:
+                    handler.close()
+                    panel.deleteLater()
+
+    def test_close_event_flushes_debounced_storage_without_killing_players(self) -> None:
+        """MainWindow.closeEvent synchronously flushes debounced config/history and keeps players alive."""
+        import json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg_file = tmp_path / "config.json"
+            hist_file = tmp_path / "history.json"
+            fake_proc = mock.MagicMock()
+            fake_proc.poll.return_value = None
+
+            with (
+                mock.patch.object(storage, "CONFIG_FILE", cfg_file),
+                mock.patch.object(storage, "HISTORY_FILE", hist_file),
+                mock.patch.object(storage, "LOG_DIR", tmp_path / "logs"),
+                mock.patch("screen_mirroring_capture.ui.main_window.MainWindow._probe_url_async"),
+                mock.patch.object(QApplication, "quit"),
+            ):
+                w = MainWindow()
+                w._player_service.player_proc = fake_proc
+                w._set_cfg("device_name", "FlushCheckTV")
+                url = _test_stream("flush_check.m3u8")
+                w._on_url_captured(url)
+
+                # Close immediately (well before 300ms debounce) -> must flush synchronously
+                w._quitting = True
+                w.close()
+                QCoreApplication.processEvents()
+
+                saved_cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+                saved_hist = json.loads(hist_file.read_text(encoding="utf-8"))["records"]
+                self.assertEqual(saved_cfg.get("device_name"), "FlushCheckTV")
+                self.assertTrue(any(r.get("url") == url for r in saved_hist))
+                fake_proc.terminate.assert_not_called()
+                fake_proc.kill.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

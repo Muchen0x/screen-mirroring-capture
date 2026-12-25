@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import atexit
+import copy
 import faulthandler
 import json
 import logging
@@ -14,7 +16,7 @@ import traceback
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Iterator, TextIO
+from typing import Callable, Iterator, TextIO
 
 log = logging.getLogger(__name__)
 
@@ -275,57 +277,230 @@ def _backup_corrupt_config(path: Path) -> Path | None:
         return None
 
 
+STORAGE_DEBOUNCE_SEC = 0.3
+
+
+def _stat_signature(path: Path) -> tuple[int, int] | None:
+    try:
+        st = path.stat()
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+class ConfigStore:
+    """Thread-safe in-memory cached config store with debounced atomic disk persistence."""
+
+    def __init__(self, path_getter: Callable[[], Path], *, debounce_sec: float = STORAGE_DEBOUNCE_SEC) -> None:
+        self._path_getter = path_getter
+        self._debounce_sec = max(0.0, float(debounce_sec))
+        self._lock = threading.RLock()
+        self._cache: dict | None = None
+        self._cached_path: Path | None = None
+        self._cached_sig: tuple[int, int] | None = None
+        self._pending_path: Path | None = None
+        self._dirty = False
+        self._timer: threading.Timer | None = None
+
+    def _cancel_timer_locked(self) -> None:
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+
+    def _flush_locked(self) -> None:
+        self._cancel_timer_locked()
+        if not self._dirty or self._cache is None or self._pending_path is None:
+            return
+        target = self._pending_path
+        payload = json.dumps(self._cache, ensure_ascii=False, indent=2)
+        self._dirty = False
+        try:
+            _atomic_write_text(target, payload)
+            self._cached_sig = _stat_signature(target)
+        except Exception:
+            log.debug("Failed to save config", exc_info=True)
+
+    def load(self) -> dict:
+        with self._lock:
+            path = self._path_getter()
+            if self._cache is not None and self._cached_path == path:
+                if self._dirty:
+                    return copy.deepcopy(self._cache)
+                sig = _stat_signature(path)
+                if sig is not None and sig == self._cached_sig:
+                    return copy.deepcopy(self._cache)
+            elif self._dirty and self._pending_path is not None and self._pending_path != path:
+                self._flush_locked()
+
+            if path.exists():
+                try:
+                    config = json.loads(path.read_text(encoding="utf-8"))
+                    if not isinstance(config, dict):
+                        raise ValueError("config root must be a JSON object")
+                    config.pop("default_player", None)
+                    needs_save = False
+                    if "players" not in config or not isinstance(config["players"], dict):
+                        config["players"] = _seed_default_players()
+                        needs_save = True
+                    self._cache = copy.deepcopy(config)
+                    self._cached_path = path
+                    if needs_save:
+                        self._pending_path = path
+                        self._dirty = True
+                        self._flush_locked()
+                    else:
+                        self._cached_sig = _stat_signature(path)
+                    return copy.deepcopy(self._cache)
+                except Exception as exc:
+                    backup = _backup_corrupt_config(path)
+                    log.warning(
+                        "配置文件解析失败 (%s)，已备份至 %s 并回退默认配置",
+                        exc,
+                        backup if backup is not None else "（备份失败）",
+                    )
+
+            config = {"players": _seed_default_players()}
+            self._cache = copy.deepcopy(config)
+            self._cached_path = path
+            self._pending_path = path
+            self._dirty = True
+            self._flush_locked()
+            return copy.deepcopy(self._cache)
+
+    def save(self, config: dict, *, immediate: bool = False) -> None:
+        with self._lock:
+            path = self._path_getter()
+            if self._dirty and self._pending_path is not None and self._pending_path != path:
+                self._flush_locked()
+            self._cache = copy.deepcopy(config)
+            self._cached_path = path
+            self._pending_path = path
+            self._dirty = True
+            if immediate or self._debounce_sec <= 0:
+                self._flush_locked()
+                return
+            self._cancel_timer_locked()
+            timer = threading.Timer(self._debounce_sec, self.flush)
+            timer.daemon = True
+            self._timer = timer
+            timer.start()
+
+    def flush(self) -> None:
+        with self._lock:
+            self._flush_locked()
+
+
+class HistoryStore:
+    """Thread-safe in-memory cached history store with debounced atomic disk persistence."""
+
+    def __init__(self, path_getter: Callable[[], Path], *, debounce_sec: float = STORAGE_DEBOUNCE_SEC) -> None:
+        self._path_getter = path_getter
+        self._debounce_sec = max(0.0, float(debounce_sec))
+        self._lock = threading.RLock()
+        self._cache: list[dict] | None = None
+        self._cached_path: Path | None = None
+        self._cached_sig: tuple[int, int] | None = None
+        self._pending_path: Path | None = None
+        self._dirty = False
+        self._timer: threading.Timer | None = None
+
+    def _cancel_timer_locked(self) -> None:
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+
+    def _flush_locked(self) -> None:
+        self._cancel_timer_locked()
+        if not self._dirty or self._cache is None or self._pending_path is None:
+            return
+        target = self._pending_path
+        payload = json.dumps({"records": self._cache}, ensure_ascii=False, indent=2)
+        self._dirty = False
+        try:
+            _atomic_write_text(target, payload)
+            self._cached_sig = _stat_signature(target)
+        except Exception:
+            log.debug("Failed to save history", exc_info=True)
+
+    def load(self) -> list[dict]:
+        with self._lock:
+            path = self._path_getter()
+            if self._cache is not None and self._cached_path == path:
+                if self._dirty:
+                    return copy.deepcopy(self._cache)
+                sig = _stat_signature(path)
+                if sig is not None and sig == self._cached_sig:
+                    return copy.deepcopy(self._cache)
+            elif self._dirty and self._pending_path is not None and self._pending_path != path:
+                self._flush_locked()
+
+            records: list[dict] = []
+            try:
+                if path.exists():
+                    loaded = json.loads(path.read_text(encoding="utf-8")).get("records", [])
+                    if isinstance(loaded, list):
+                        records = loaded
+            except Exception:
+                log.debug("Failed to load history", exc_info=True)
+            self._cache = copy.deepcopy(records)
+            self._cached_path = path
+            self._cached_sig = _stat_signature(path)
+            return copy.deepcopy(self._cache)
+
+    def save(self, records: list[dict], *, immediate: bool = False) -> None:
+        with self._lock:
+            path = self._path_getter()
+            if self._dirty and self._pending_path is not None and self._pending_path != path:
+                self._flush_locked()
+            self._cache = copy.deepcopy(records)
+            self._cached_path = path
+            self._pending_path = path
+            self._dirty = True
+            if immediate or self._debounce_sec <= 0:
+                self._flush_locked()
+                return
+            self._cancel_timer_locked()
+            timer = threading.Timer(self._debounce_sec, self.flush)
+            timer.daemon = True
+            self._timer = timer
+            timer.start()
+
+    def flush(self) -> None:
+        with self._lock:
+            self._flush_locked()
+
+
+CONFIG_STORE = ConfigStore(lambda: CONFIG_FILE, debounce_sec=STORAGE_DEBOUNCE_SEC)
+HISTORY_STORE = HistoryStore(lambda: HISTORY_FILE, debounce_sec=STORAGE_DEBOUNCE_SEC)
+
+
+def flush_storage() -> None:
+    """Synchronously flush any debounced config and history writes to disk."""
+    CONFIG_STORE.flush()
+    HISTORY_STORE.flush()
+
+
+atexit.register(flush_storage)
+
+
 def _load_config() -> dict:
     """Load configuration from file, backing up corrupt JSON and preserving an explicit empty ``players`` dict."""
-    if CONFIG_FILE.exists():
-        try:
-            config = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
-            if not isinstance(config, dict):
-                raise ValueError("config root must be a JSON object")
-            config.pop("default_player", None)
-            if "players" not in config or not isinstance(config["players"], dict):
-                config["players"] = _seed_default_players()
-                _save_config(config)
-            return config
-        except Exception as exc:
-            backup = _backup_corrupt_config(CONFIG_FILE)
-            log.warning(
-                "配置文件解析失败 (%s)，已备份至 %s 并回退默认配置",
-                exc,
-                backup if backup is not None else "（备份失败）",
-            )
-    config = {"players": _seed_default_players()}
-    _save_config(config)
-    return config
+    return CONFIG_STORE.load()
 
 
 def _save_config(config: dict) -> None:
-    """Save configuration to file."""
-    try:
-        _atomic_write_text(CONFIG_FILE, json.dumps(config, ensure_ascii=False, indent=2))
-    except Exception:
-        log.debug("Failed to save config", exc_info=True)
+    """Save configuration via the debounced in-memory ConfigStore."""
+    CONFIG_STORE.save(config)
 
 
 def _load_history() -> list:
-    """Load capture history from file."""
-    try:
-        if HISTORY_FILE.exists():
-            return json.loads(HISTORY_FILE.read_text(encoding="utf-8")).get("records", [])
-    except Exception:
-        log.debug("Failed to load history", exc_info=True)
-    return []
+    """Load capture history via the in-memory cached HistoryStore."""
+    return HISTORY_STORE.load()
 
 
 def _save_history(records: list) -> None:
-    """Save capture history to file."""
-    try:
-        _atomic_write_text(
-            HISTORY_FILE,
-            json.dumps({"records": records}, ensure_ascii=False, indent=2),
-        )
-    except Exception:
-        log.debug("Failed to save history", exc_info=True)
+    """Save capture history via the debounced in-memory HistoryStore."""
+    HISTORY_STORE.save(records)
 
 
 def _add_history_record(url: str, info: dict, remark: str = "") -> None:

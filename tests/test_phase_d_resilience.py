@@ -532,5 +532,49 @@ class TestVersionFileGenerator(unittest.TestCase):
         self.assertTrue(synced)
 
 
+class TestDebouncedStorage(unittest.TestCase):
+    """Tests for ConfigStore and HistoryStore in-memory caching, 300ms debounce coalescing, and flush()."""
+
+    def test_config_store_coalesces_burst_writes_and_flushes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_file = Path(tmp) / "config.json"
+            store = storage.ConfigStore(lambda: cfg_file, debounce_sec=0.25)
+            with mock.patch.object(storage, "_atomic_write_text", wraps=storage._atomic_write_text) as spy_write:
+                for i in range(20):
+                    store.save({"players": {}, "seq": i})
+                # Burst writes coalesced in memory; zero disk writes before debounce/flush
+                self.assertEqual(spy_write.call_count, 0)
+                self.assertEqual(store.load()["seq"], 19)
+
+                # Explicit flush persists latest state in a single atomic write
+                store.flush()
+                self.assertEqual(spy_write.call_count, 1)
+                on_disk = json.loads(cfg_file.read_text(encoding="utf-8"))
+                self.assertEqual(on_disk["seq"], 19)
+                self.assertEqual(on_disk["players"], {})
+
+            # Automatic timer flush works after debounce window
+            fast_store = storage.ConfigStore(lambda: cfg_file, debounce_sec=0.05)
+            fast_store.save({"players": {}, "seq": 99})
+            time.sleep(0.15)
+            self.assertEqual(json.loads(cfg_file.read_text(encoding="utf-8"))["seq"], 99)
+
+    def test_history_store_coalesces_burst_writes_and_flushes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            hist_file = Path(tmp) / "history.json"
+            store = storage.HistoryStore(lambda: hist_file, debounce_sec=0.25)
+            with mock.patch.object(storage, "_atomic_write_text", wraps=storage._atomic_write_text) as spy_write:
+                for i in range(15):
+                    store.save([{"id": i + 1, "url": _stream(f"v{i}.m3u8")}])
+                self.assertEqual(spy_write.call_count, 0)
+                self.assertEqual(store.load()[0]["id"], 15)
+
+                store.flush()
+                self.assertEqual(spy_write.call_count, 1)
+                on_disk = json.loads(hist_file.read_text(encoding="utf-8"))["records"]
+                self.assertEqual(len(on_disk), 1)
+                self.assertEqual(on_disk[0]["id"], 15)
+
+
 if __name__ == "__main__":
     unittest.main()

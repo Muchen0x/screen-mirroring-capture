@@ -64,6 +64,7 @@ from ..storage import (
     _save_config,
     _save_history,
     _uninstall_exception_hooks,
+    flush_storage,
     suspend_crash_faulthandler,
 )
 from .controls import (
@@ -910,7 +911,7 @@ class MainWindow(FramelessWindow):
         self._log_handler.setFormatter(
             logging.Formatter("%(asctime)s [%(levelname)s] [%(name)s] %(message)s", datefmt="%H:%M:%S")
         )
-        self._log_handler.bridge.recordEmitted.connect(self._log_panel.append_current)
+        self._log_handler.bridge.batchEmitted.connect(self._log_panel.append_batch)
         logging.getLogger().addHandler(self._log_handler)
 
     def _top_pane_required_height(self) -> int:
@@ -2163,6 +2164,7 @@ class MainWindow(FramelessWindow):
             _merge_session_to_history(log_file)
             self._log_handler = None
 
+        flush_storage()
         self._queue_window.allow_close = True
         self._queue_window.close()
         self._tray.hide()
@@ -2201,6 +2203,7 @@ def run_app() -> None:
         win.show()
         code = app.exec()
     finally:
+        flush_storage()
         instance.release()
         _uninstall_exception_hooks()
         _disable_crash_faulthandler(crash_fh)
