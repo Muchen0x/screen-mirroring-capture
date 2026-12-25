@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ctypes
-import faulthandler
 import logging
 import os
 import subprocess
@@ -12,7 +11,6 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import TextIO
 
 from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QCursor, QIcon
@@ -50,18 +48,23 @@ from ..storage import (
     _META_FIELDS,
     _add_history_record,
     _cleanup_stale_files,
+    _disable_crash_faulthandler,
+    _enable_crash_faulthandler,
     _find_tool,
     _get_ipc_mode,
     _get_player_icon,
     _get_player_manual_protocol,
     _get_player_path,
     _get_player_protocol,
+    _install_exception_hooks,
     _load_config,
     _load_history,
     _merge_session_to_history,
     _parse_port,
     _save_config,
     _save_history,
+    _uninstall_exception_hooks,
+    suspend_crash_faulthandler,
 )
 from .controls import (
     AddPlayerButton,
@@ -1320,13 +1323,17 @@ class MainWindow(FramelessWindow):
         return (self._config.get("save_dir") or "").strip() or str(Path.home() / "Videos")
 
     def _browse_save_dir(self) -> None:
-        p = QFileDialog.getExistingDirectory(self, "选择默认录制保存目录", self._effective_save_dir())
+        with suspend_crash_faulthandler():
+            p = QFileDialog.getExistingDirectory(self, "选择默认录制保存目录", self._effective_save_dir())
         if p:
             self._set_cfg("save_dir", p)
             self._toast.show_message("默认录制目录已更新")
 
     def _browse_audio_dir(self) -> None:
-        p = QFileDialog.getExistingDirectory(self, "选择 AirPlay 音频保存目录", self._config.get("audio_output", ""))
+        with suspend_crash_faulthandler():
+            p = QFileDialog.getExistingDirectory(
+                self, "选择 AirPlay 音频保存目录", self._config.get("audio_output", "")
+            )
         if p:
             self._set_cfg("audio_output", p)
             self._toast.show_message("音频保存目录已更新")
@@ -2088,10 +2095,20 @@ class MainWindow(FramelessWindow):
         if not last_path:
             return
         p = Path(last_path)
-        if sys.platform == "win32" and p.exists():
-            subprocess.Popen(["explorer", "/select,", str(p)])
-        elif p.parent.is_dir():
-            os.startfile(str(p.parent))  # type: ignore[attr-defined]
+        if sys.platform == "win32":
+            if p.exists():
+                subprocess.Popen(["explorer", "/select,", str(p)])
+            elif p.parent.is_dir():
+                os.startfile(str(p.parent))  # type: ignore[attr-defined]
+        elif sys.platform == "darwin":
+            if p.exists():
+                subprocess.Popen(["open", "-R", str(p)])
+            elif p.parent.is_dir():
+                subprocess.Popen(["open", str(p.parent)])
+        else:
+            target = p.parent if p.parent.is_dir() else (p if p.is_dir() else None)
+            if target is not None:
+                subprocess.Popen(["xdg-open", str(target)])
 
     # ── Clipboard & Shutdown ─────────────────────────────────
 
@@ -2141,36 +2158,6 @@ class MainWindow(FramelessWindow):
         QApplication.quit()
 
 
-def _enable_crash_faulthandler(log_dir: Path | None = None) -> TextIO | None:
-    """Enable faulthandler writing native crash tracebacks to LOG_DIR/crash.log."""
-    target_dir = log_dir if log_dir is not None else LOG_DIR
-    try:
-        target_dir.mkdir(parents=True, exist_ok=True)
-        fh = open(target_dir / "crash.log", "a", encoding="utf-8")
-        faulthandler.enable(file=fh, all_threads=True)
-        return fh
-    except Exception:
-        return None
-
-
-def _disable_crash_faulthandler(fh: TextIO | None) -> None:
-    """Disable faulthandler and safely flush/close the crash log handle."""
-    if fh is None:
-        return
-    try:
-        faulthandler.disable()
-    except Exception:
-        pass
-    try:
-        fh.flush()
-    except Exception:
-        pass
-    try:
-        fh.close()
-    except Exception:
-        pass
-
-
 def run_app() -> None:
     """Launch the PySide6 desktop application with single-instance protection."""
     _cleanup_stale_files()
@@ -2184,6 +2171,7 @@ def run_app() -> None:
         sys.exit(EXIT_ALREADY_RUNNING)
 
     crash_fh = _enable_crash_faulthandler()
+    _install_exception_hooks()
     try:
         app = QApplication.instance() or QApplication(sys.argv)
         app.setStyle(CompactToolTipStyle(app.style().objectName()))
@@ -2202,5 +2190,6 @@ def run_app() -> None:
         code = app.exec()
     finally:
         instance.release()
+        _uninstall_exception_hooks()
         _disable_crash_faulthandler(crash_fh)
     sys.exit(code)

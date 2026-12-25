@@ -31,6 +31,7 @@ from ..storage import (
     _DEFAULT_PORTS,
     _PROTOCOL_HELP,
     _parse_port,
+    suspend_crash_faulthandler,
 )
 from .controls import CardFrame, RoundButton, WheelSelector, install_overlay_scrollbar
 from .frameless import FramelessDialog
@@ -434,7 +435,8 @@ class RecordDialog(FramelessDialog):
             self._lbl_warn.setText("")
 
     def _browse_dir(self) -> None:
-        path = QFileDialog.getExistingDirectory(self, "选择存储目录", self._dir_edit.text().strip())
+        with suspend_crash_faulthandler():
+            path = QFileDialog.getExistingDirectory(self, "选择存储目录", self._dir_edit.text().strip())
         if path:
             self._dir_edit.setText(path)
 
@@ -623,21 +625,23 @@ class _PlayerEditDialog(FramelessDialog):
         self._icon_preview.setPixmap(ic.pixmap(QSize(24, 24)))
 
     def _browse(self) -> None:
-        p, _ = QFileDialog.getOpenFileName(
-            self, "选择播放器可执行文件", "", "可执行文件 (*.exe);;所有文件 (*.*)"
-        )
+        with suspend_crash_faulthandler():
+            p, _ = QFileDialog.getOpenFileName(
+                self, "选择播放器可执行文件", "", "可执行文件 (*.exe);;所有文件 (*.*)"
+            )
         if p:
             self._path_edit.setText(p)
             if not self._name_edit.text().strip():
                 self._name_edit.setText(Path(p).stem)
 
     def _browse_icon(self) -> None:
-        p, _ = QFileDialog.getOpenFileName(
-            self,
-            "选择播放器图标",
-            self._icon_edit.text().strip() or self._path_edit.text().strip(),
-            "图标或图片 (*.ico *.png *.svg *.jpg *.jpeg *.webp *.bmp *.exe);;所有文件 (*.*)",
-        )
+        with suspend_crash_faulthandler():
+            p, _ = QFileDialog.getOpenFileName(
+                self,
+                "选择播放器图标",
+                self._icon_edit.text().strip() or self._path_edit.text().strip(),
+                "图标或图片 (*.ico *.png *.svg *.jpg *.jpeg *.webp *.bmp *.exe);;所有文件 (*.*)",
+            )
         if p:
             self._icon_edit.setText(p)
 

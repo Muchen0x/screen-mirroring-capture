@@ -1484,6 +1484,151 @@ class TestPhaseBPolishAndResilience(unittest.TestCase):
                 w.close()
                 QCoreApplication.processEvents()
 
+    def test_native_file_dialogs_suspend_crash_faulthandler(self) -> None:
+        """All native QFileDialog entry points run inside suspend_crash_faulthandler()."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fh = storage._enable_crash_faulthandler(tmp_path / "logs")
+            observed_depths: list[int] = []
+
+            def fake_get_dir(*_args, **_kwargs) -> str:
+                observed_depths.append(storage._CRASH_SUSPEND_DEPTH)
+                return str(tmp_path)
+
+            def fake_get_file(*_args, **_kwargs) -> tuple[str, str]:
+                observed_depths.append(storage._CRASH_SUSPEND_DEPTH)
+                return str(tmp_path / "demo.exe"), ""
+
+            try:
+                with (
+                    mock.patch.object(storage, "CONFIG_FILE", tmp_path / "config.json"),
+                    mock.patch.object(storage, "HISTORY_FILE", tmp_path / "history.json"),
+                    mock.patch.object(storage, "LOG_DIR", tmp_path / "logs"),
+                    mock.patch("screen_mirroring_capture.ui.main_window.MainWindow._probe_url_async"),
+                    mock.patch.object(QApplication, "quit"),
+                    mock.patch(
+                        "screen_mirroring_capture.ui.main_window.QFileDialog.getExistingDirectory",
+                        side_effect=fake_get_dir,
+                    ),
+                    mock.patch(
+                        "screen_mirroring_capture.ui.dialogs.QFileDialog.getExistingDirectory",
+                        side_effect=fake_get_dir,
+                    ),
+                    mock.patch(
+                        "screen_mirroring_capture.ui.dialogs.QFileDialog.getOpenFileName",
+                        side_effect=fake_get_file,
+                    ),
+                ):
+                    w = MainWindow()
+                    w._browse_save_dir()
+                    w._browse_audio_dir()
+
+                    rec_dlg = RecordDialog(w, _test_stream("live.m3u8"), str(tmp_path))
+                    rec_dlg._browse_dir()
+                    rec_dlg.close()
+
+                    player_dlg = _PlayerEditDialog("编辑播放器", parent=w)
+                    player_dlg._browse()
+                    player_dlg._browse_icon()
+                    player_dlg.close()
+
+                    w._quitting = True
+                    w.close()
+                    QCoreApplication.processEvents()
+
+                self.assertEqual(observed_depths, [1, 1, 1, 1, 1])
+                self.assertEqual(storage._CRASH_SUSPEND_DEPTH, 0)
+            finally:
+                storage._disable_crash_faulthandler(fh)
+
+    def test_open_recorded_folder_cross_platform(self) -> None:
+        """_open_recorded_folder uses explorer/startfile on Windows, open on macOS, and xdg-open on Linux."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            rec_file = tmp_path / "clip.mp4"
+            rec_file.write_bytes(b"data")
+            missing_file = tmp_path / "deleted.mp4"
+
+            with (
+                mock.patch.object(storage, "CONFIG_FILE", tmp_path / "config.json"),
+                mock.patch.object(storage, "HISTORY_FILE", tmp_path / "history.json"),
+                mock.patch.object(storage, "LOG_DIR", tmp_path / "logs"),
+                mock.patch("screen_mirroring_capture.ui.main_window.MainWindow._probe_url_async"),
+                mock.patch.object(QApplication, "quit"),
+            ):
+                w = MainWindow()
+                try:
+                    # Windows: existing file -> explorer /select,
+                    w._recorder_service._last_output_path = str(rec_file)
+                    with (
+                        mock.patch("screen_mirroring_capture.ui.main_window.sys.platform", "win32"),
+                        mock.patch("screen_mirroring_capture.ui.main_window.subprocess.Popen") as spy_popen,
+                    ):
+                        w._open_recorded_folder()
+                        spy_popen.assert_called_once_with(["explorer", "/select,", str(rec_file)])
+
+                    # macOS: existing file -> open -R; missing file -> open parent
+                    with (
+                        mock.patch("screen_mirroring_capture.ui.main_window.sys.platform", "darwin"),
+                        mock.patch("screen_mirroring_capture.ui.main_window.subprocess.Popen") as spy_popen,
+                    ):
+                        w._open_recorded_folder()
+                        spy_popen.assert_called_once_with(["open", "-R", str(rec_file)])
+
+                    w._recorder_service._last_output_path = str(missing_file)
+                    with (
+                        mock.patch("screen_mirroring_capture.ui.main_window.sys.platform", "darwin"),
+                        mock.patch("screen_mirroring_capture.ui.main_window.subprocess.Popen") as spy_popen,
+                    ):
+                        w._open_recorded_folder()
+                        spy_popen.assert_called_once_with(["open", str(tmp_path)])
+
+                    # Linux: xdg-open parent dir
+                    w._recorder_service._last_output_path = str(rec_file)
+                    with (
+                        mock.patch("screen_mirroring_capture.ui.main_window.sys.platform", "linux"),
+                        mock.patch("screen_mirroring_capture.ui.main_window.subprocess.Popen") as spy_popen,
+                    ):
+                        w._open_recorded_folder()
+                        spy_popen.assert_called_once_with(["xdg-open", str(tmp_path)])
+                finally:
+                    w._quitting = True
+                    w.close()
+                    QCoreApplication.processEvents()
+
+    def test_close_window_does_not_kill_launched_players(self) -> None:
+        """Closing MainWindow leaves already-launched external player processes running."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_auto_proc = mock.MagicMock()
+            fake_auto_proc.poll.return_value = None
+            fake_manual_proc = mock.MagicMock()
+            fake_manual_proc.poll.return_value = None
+
+            with (
+                mock.patch.object(storage, "CONFIG_FILE", tmp_path / "config.json"),
+                mock.patch.object(storage, "HISTORY_FILE", tmp_path / "history.json"),
+                mock.patch.object(storage, "LOG_DIR", tmp_path / "logs"),
+                mock.patch("screen_mirroring_capture.ui.main_window.MainWindow._probe_url_async"),
+                mock.patch.object(QApplication, "quit"),
+            ):
+                w = MainWindow()
+                w._player_service.player_proc = fake_auto_proc
+                w._player_service.manual_procs.append(fake_manual_proc)
+
+                with mock.patch.object(
+                    w._player_service, "cleanup_playlist", wraps=w._player_service.cleanup_playlist
+                ) as spy_cleanup:
+                    w._quitting = True
+                    w.close()
+                    QCoreApplication.processEvents()
+                    spy_cleanup.assert_called_once()
+
+                fake_auto_proc.terminate.assert_not_called()
+                fake_auto_proc.kill.assert_not_called()
+                fake_manual_proc.terminate.assert_not_called()
+                fake_manual_proc.kill.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

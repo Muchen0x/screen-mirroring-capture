@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import faulthandler
 import json
 import logging
 import os
@@ -9,8 +10,11 @@ import shutil
 import sys
 import tempfile
 import threading
+import traceback
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
+from typing import Iterator, TextIO
 
 log = logging.getLogger(__name__)
 
@@ -31,6 +35,7 @@ HISTORY_FILE = CONFIG_DIR / "history.json"
 
 MAX_HISTORY_RECORDS = 1000
 MAX_HISTORY_LOG_SIZE = 20 * 1024 * 1024  # 20 MB
+MAX_CRASH_LOG_SIZE = 2 * 1024 * 1024     # 2 MB
 
 # history.json is read-modify-written from both the Tk main thread and from
 # ffprobe worker threads, so every mutation must hold this lock.
@@ -254,18 +259,41 @@ def _atomic_write_text(path: Path, text: str) -> None:
         raise
 
 
-def _load_config() -> dict:
-    """Load configuration from file."""
+def _backup_corrupt_config(path: Path) -> Path | None:
+    """Copy a corrupt config file aside as ``config.json.corrupt.<timestamp>`` before resetting."""
     try:
-        if CONFIG_FILE.exists():
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        backup = path.with_name(f"{path.name}.corrupt.{stamp}")
+        idx = 1
+        while backup.exists():
+            backup = path.with_name(f"{path.name}.corrupt.{stamp}_{idx}")
+            idx += 1
+        shutil.copy2(path, backup)
+        return backup
+    except Exception:
+        log.debug("Failed to backup corrupt config %s", path, exc_info=True)
+        return None
+
+
+def _load_config() -> dict:
+    """Load configuration from file, backing up corrupt JSON and preserving an explicit empty ``players`` dict."""
+    if CONFIG_FILE.exists():
+        try:
             config = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+            if not isinstance(config, dict):
+                raise ValueError("config root must be a JSON object")
             config.pop("default_player", None)
-            if "players" not in config or not config["players"]:
+            if "players" not in config or not isinstance(config["players"], dict):
                 config["players"] = _seed_default_players()
                 _save_config(config)
             return config
-    except Exception:
-        log.debug("Failed to load config", exc_info=True)
+        except Exception as exc:
+            backup = _backup_corrupt_config(CONFIG_FILE)
+            log.warning(
+                "配置文件解析失败 (%s)，已备份至 %s 并回退默认配置",
+                exc,
+                backup if backup is not None else "（备份失败）",
+            )
     config = {"players": _seed_default_players()}
     _save_config(config)
     return config
@@ -384,9 +412,39 @@ def _clear_log_files(mode: str = "history", current_file: Path | None = None) ->
         log.debug("Failed to clear log files", exc_info=True)
 
 
-def _cleanup_stale_files(days: int = 3) -> None:
-    """Remove orphaned session logs and faulthandler dumps older than *days*."""
+def _rotate_crash_log(target_dir: Path | None = None, *, max_bytes: int | None = None) -> Path | None:
+    """Rotate ``crash.log`` when its size exceeds *max_bytes*."""
+    base_dir = target_dir if target_dir is not None else LOG_DIR
+    limit = MAX_CRASH_LOG_SIZE if max_bytes is None else max_bytes
+    crash_file = base_dir / "crash.log"
     try:
+        if not crash_file.exists() or crash_file.stat().st_size <= limit:
+            return None
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        rotated = base_dir / f"crash.{stamp}.log"
+        idx = 1
+        while rotated.exists():
+            rotated = base_dir / f"crash.{stamp}_{idx}.log"
+            idx += 1
+        try:
+            os.replace(crash_file, rotated)
+            return rotated
+        except OSError:
+            # Fallback when another handle holds crash.log: truncate in place.
+            with open(crash_file, "w", encoding="utf-8"):
+                pass
+            return None
+    except Exception:
+        log.debug("Failed to rotate crash.log", exc_info=True)
+        return None
+
+
+def _cleanup_stale_files(days: int = 3) -> None:
+    """Remove orphaned session logs, faulthandler dumps, and stale/oversized crash logs."""
+    try:
+        if not LOG_DIR.exists():
+            return
+        _rotate_crash_log(LOG_DIR)
         cutoff = datetime.now().timestamp() - days * 86400
         for f in LOG_DIR.iterdir():
             if not f.is_file():
@@ -399,6 +457,14 @@ def _cleanup_stale_files(days: int = 3) -> None:
                 elif name.startswith("faulthandler-") and name.endswith(".txt"):
                     ts_str = name[len("faulthandler-") : -len(".txt")]
                     ts = datetime.strptime(ts_str, "%Y%m%d-%H%M%S").timestamp()
+                elif name.startswith("crash.") and name.endswith(".log"):
+                    ts_str = name[len("crash.") : -len(".log")].split("_", 1)[0]
+                    try:
+                        ts = datetime.strptime(ts_str, "%Y%m%d-%H%M%S").timestamp()
+                    except ValueError:
+                        ts = f.stat().st_mtime
+                elif name == "crash.log":
+                    ts = f.stat().st_mtime
                 else:
                     continue
                 if ts < cutoff:
@@ -407,3 +473,153 @@ def _cleanup_stale_files(days: int = 3) -> None:
                 pass
     except Exception:
         log.debug("Failed to cleanup stale files", exc_info=True)
+
+
+# ── Native crash faulthandler & Python exception hooks ───────
+
+_CRASH_LOCK = threading.RLock()
+_CRASH_FH: TextIO | None = None
+_CRASH_SUSPEND_DEPTH = 0
+_PREV_SYS_EXCEPTHOOK = None
+_PREV_THREADING_EXCEPTHOOK = None
+_HOOKS_INSTALLED = False
+
+
+def _enable_crash_faulthandler(log_dir: Path | None = None) -> TextIO | None:
+    """Enable faulthandler writing native crash tracebacks to LOG_DIR/crash.log (with >2MB rotation)."""
+    global _CRASH_FH, _CRASH_SUSPEND_DEPTH
+    target_dir = log_dir if log_dir is not None else LOG_DIR
+    with _CRASH_LOCK:
+        try:
+            target_dir.mkdir(parents=True, exist_ok=True)
+            _rotate_crash_log(target_dir)
+            fh = open(target_dir / "crash.log", "a", encoding="utf-8")
+            faulthandler.enable(file=fh, all_threads=True)
+            _CRASH_FH = fh
+            _CRASH_SUSPEND_DEPTH = 0
+            return fh
+        except Exception:
+            return None
+
+
+def _disable_crash_faulthandler(fh: TextIO | None = None) -> None:
+    """Disable faulthandler and safely flush/close the crash log handle."""
+    global _CRASH_FH, _CRASH_SUSPEND_DEPTH
+    with _CRASH_LOCK:
+        target_fh = fh if fh is not None else _CRASH_FH
+        if target_fh is None:
+            return
+        try:
+            faulthandler.disable()
+        except Exception:
+            pass
+        try:
+            target_fh.flush()
+        except Exception:
+            pass
+        try:
+            target_fh.close()
+        except Exception:
+            pass
+        if target_fh is _CRASH_FH:
+            _CRASH_FH = None
+            _CRASH_SUSPEND_DEPTH = 0
+
+
+@contextmanager
+def suspend_crash_faulthandler() -> Iterator[None]:
+    """Temporarily pause faulthandler around native Windows file dialogs to avoid COM 0x8001010e spam."""
+    global _CRASH_SUSPEND_DEPTH
+    suspended = False
+    with _CRASH_LOCK:
+        if _CRASH_FH is not None and not _CRASH_FH.closed:
+            if _CRASH_SUSPEND_DEPTH == 0:
+                try:
+                    faulthandler.disable()
+                except Exception:
+                    pass
+            _CRASH_SUSPEND_DEPTH += 1
+            suspended = True
+    try:
+        yield
+    finally:
+        if suspended:
+            with _CRASH_LOCK:
+                _CRASH_SUSPEND_DEPTH = max(0, _CRASH_SUSPEND_DEPTH - 1)
+                if _CRASH_SUSPEND_DEPTH == 0 and _CRASH_FH is not None and not _CRASH_FH.closed:
+                    try:
+                        faulthandler.enable(file=_CRASH_FH, all_threads=True)
+                    except Exception:
+                        pass
+
+
+def _write_crash_exception(header: str, exc_type, exc_value, exc_tb) -> None:
+    """Log an uncaught Python exception and append it to crash.log."""
+    formatted = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+    stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    entry = f"\n[{stamp}] {header}\n{formatted}"
+    try:
+        log.critical("%s\n%s", header, formatted.rstrip())
+    except Exception:
+        pass
+    with _CRASH_LOCK:
+        try:
+            if _CRASH_FH is not None and not _CRASH_FH.closed:
+                _CRASH_FH.write(entry)
+                _CRASH_FH.flush()
+            else:
+                LOG_DIR.mkdir(parents=True, exist_ok=True)
+                with open(LOG_DIR / "crash.log", "a", encoding="utf-8") as fh:
+                    fh.write(entry)
+                    fh.flush()
+        except Exception:
+            pass
+
+
+def _install_exception_hooks() -> None:
+    """Install sys.excepthook and threading.excepthook to capture uncaught Python exceptions."""
+    global _PREV_SYS_EXCEPTHOOK, _PREV_THREADING_EXCEPTHOOK, _HOOKS_INSTALLED
+    with _CRASH_LOCK:
+        if _HOOKS_INSTALLED:
+            return
+        _PREV_SYS_EXCEPTHOOK = sys.excepthook
+        _PREV_THREADING_EXCEPTHOOK = getattr(threading, "excepthook", None)
+
+        def _sys_hook(exc_type, exc_value, exc_tb) -> None:
+            if not issubclass(exc_type, (KeyboardInterrupt, SystemExit)):
+                _write_crash_exception("Uncaught exception", exc_type, exc_value, exc_tb)
+            if callable(_PREV_SYS_EXCEPTHOOK):
+                _PREV_SYS_EXCEPTHOOK(exc_type, exc_value, exc_tb)
+
+        def _thread_hook(args) -> None:
+            exc_type = getattr(args, "exc_type", Exception)
+            if not issubclass(exc_type, (KeyboardInterrupt, SystemExit)):
+                tname = getattr(getattr(args, "thread", None), "name", "unknown")
+                _write_crash_exception(
+                    f"Uncaught thread exception ({tname})",
+                    exc_type,
+                    getattr(args, "exc_value", None),
+                    getattr(args, "exc_traceback", None),
+                )
+            if callable(_PREV_THREADING_EXCEPTHOOK):
+                _PREV_THREADING_EXCEPTHOOK(args)
+
+        sys.excepthook = _sys_hook
+        if hasattr(threading, "excepthook"):
+            threading.excepthook = _thread_hook
+        _HOOKS_INSTALLED = True
+
+
+def _uninstall_exception_hooks() -> None:
+    """Restore previous sys.excepthook and threading.excepthook."""
+    global _PREV_SYS_EXCEPTHOOK, _PREV_THREADING_EXCEPTHOOK, _HOOKS_INSTALLED
+    with _CRASH_LOCK:
+        if not _HOOKS_INSTALLED:
+            return
+        if _PREV_SYS_EXCEPTHOOK is not None:
+            sys.excepthook = _PREV_SYS_EXCEPTHOOK
+        if _PREV_THREADING_EXCEPTHOOK is not None and hasattr(threading, "excepthook"):
+            threading.excepthook = _PREV_THREADING_EXCEPTHOOK
+        _PREV_SYS_EXCEPTHOOK = None
+        _PREV_THREADING_EXCEPTHOOK = None
+        _HOOKS_INSTALLED = False

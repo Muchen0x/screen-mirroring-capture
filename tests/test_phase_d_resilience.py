@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import faulthandler
 import io
+import json
 import os
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from screen_mirroring_capture import storage
@@ -20,6 +24,9 @@ from screen_mirroring_capture.ssdp import SSDPAdvertiser
 from screen_mirroring_capture.ui.main_window import (
     _disable_crash_faulthandler,
     _enable_crash_faulthandler,
+    _install_exception_hooks,
+    _uninstall_exception_hooks,
+    suspend_crash_faulthandler,
 )
 
 
@@ -226,6 +233,157 @@ class TestCrashFaulthandler(unittest.TestCase):
             # File handle is released so Windows allows unlinking cleanly
             crash_file.unlink()
             self.assertFalse(crash_file.exists())
+
+    def test_crash_log_rotates_over_limit_and_stale_cleanup_prunes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log_dir = Path(tmp) / "logs"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            crash_file = log_dir / "crash.log"
+            crash_file.write_text("X" * 256, encoding="utf-8")
+
+            with mock.patch.object(storage, "MAX_CRASH_LOG_SIZE", 128):
+                fh = _enable_crash_faulthandler(log_dir)
+                try:
+                    rotated = list(log_dir.glob("crash.*.log"))
+                    self.assertEqual(len(rotated), 1)
+                    self.assertEqual(rotated[0].read_text(encoding="utf-8"), "X" * 256)
+                    self.assertEqual(crash_file.stat().st_size, 0)
+                finally:
+                    _disable_crash_faulthandler(fh)
+
+            # Seed an old rotated crash log and an old crash.log to test _cleanup_stale_files
+            old_rotated = log_dir / "crash.20200101-000000.log"
+            old_rotated.write_text("old", encoding="utf-8")
+            old_ts = time.time() - 10 * 86400
+            os.utime(crash_file, (old_ts, old_ts))
+
+            with mock.patch.object(storage, "LOG_DIR", log_dir):
+                storage._cleanup_stale_files(days=3)
+
+            self.assertFalse(old_rotated.exists())
+            self.assertFalse(crash_file.exists())
+            # Fresh rotated file from today is preserved
+            self.assertEqual(len(list(log_dir.glob("crash.*.log"))), 1)
+
+    def test_suspend_crash_faulthandler_nesting_and_exception_recovery(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log_dir = Path(tmp) / "logs"
+            fh = _enable_crash_faulthandler(log_dir)
+            self.assertIsNotNone(fh)
+            try:
+                with (
+                    mock.patch.object(faulthandler, "disable", wraps=faulthandler.disable) as spy_disable,
+                    mock.patch.object(faulthandler, "enable", wraps=faulthandler.enable) as spy_enable,
+                ):
+                    with self.assertRaises(RuntimeError):
+                        with suspend_crash_faulthandler():
+                            self.assertEqual(spy_disable.call_count, 1)
+                            self.assertEqual(spy_enable.call_count, 0)
+                            with suspend_crash_faulthandler():
+                                self.assertEqual(spy_disable.call_count, 1)
+                            # Inner exit must not re-enable yet
+                            self.assertEqual(spy_enable.call_count, 0)
+                            raise RuntimeError("dialog boom")
+
+                    # Outermost exit must re-enable even after exception
+                    self.assertEqual(spy_enable.call_count, 1)
+                    spy_enable.assert_called_with(file=fh, all_threads=True)
+                    self.assertEqual(storage._CRASH_SUSPEND_DEPTH, 0)
+            finally:
+                _disable_crash_faulthandler(fh)
+
+    def test_exception_hooks_write_to_crash_log_and_restore(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log_dir = Path(tmp) / "logs"
+            fh = _enable_crash_faulthandler(log_dir)
+            orig_sys = sys.excepthook
+            orig_thread = threading.excepthook
+            forwarded_sys: list[str] = []
+            forwarded_thread: list[str] = []
+
+            def fake_prev_sys(exc_type, exc_value, exc_tb) -> None:
+                forwarded_sys.append(str(exc_value))
+
+            def fake_prev_thread(args) -> None:
+                forwarded_thread.append(str(args.exc_value))
+
+            try:
+                sys.excepthook = fake_prev_sys
+                threading.excepthook = fake_prev_thread
+                _install_exception_hooks()
+
+                try:
+                    raise ValueError("boom-main")
+                except ValueError:
+                    exc_type, exc_value, exc_tb = sys.exc_info()
+                    sys.excepthook(exc_type, exc_value, exc_tb)
+
+                try:
+                    raise KeyError("boom-worker")
+                except KeyError:
+                    exc_type, exc_value, exc_tb = sys.exc_info()
+                    threading.excepthook(
+                        SimpleNamespace(
+                            exc_type=exc_type,
+                            exc_value=exc_value,
+                            exc_traceback=exc_tb,
+                            thread=SimpleNamespace(name="Worker-1"),
+                        )
+                    )
+
+                _uninstall_exception_hooks()
+                self.assertIs(sys.excepthook, fake_prev_sys)
+                self.assertIs(threading.excepthook, fake_prev_thread)
+                self.assertEqual(forwarded_sys, ["boom-main"])
+                self.assertEqual(forwarded_thread, ["'boom-worker'"])
+            finally:
+                _uninstall_exception_hooks()
+                sys.excepthook = orig_sys
+                threading.excepthook = orig_thread
+                _disable_crash_faulthandler(fh)
+
+            content = (log_dir / "crash.log").read_text(encoding="utf-8")
+            self.assertIn("Uncaught exception", content)
+            self.assertIn("boom-main", content)
+            self.assertIn("Uncaught thread exception (Worker-1)", content)
+            self.assertIn("boom-worker", content)
+
+
+class TestConfigResilience(unittest.TestCase):
+    """Tests for corrupt config backup and explicit empty players preservation."""
+
+    def test_load_config_backs_up_corrupt_json_before_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_file = Path(tmp) / "config.json"
+            raw_corrupt = "{broken json!!!"
+            cfg_file.write_text(raw_corrupt, encoding="utf-8")
+
+            with mock.patch.object(storage, "CONFIG_FILE", cfg_file):
+                cfg = storage._load_config()
+
+            backups = list(Path(tmp).glob("config.json.corrupt.*"))
+            self.assertEqual(len(backups), 1)
+            self.assertEqual(backups[0].read_text(encoding="utf-8"), raw_corrupt)
+            self.assertIsInstance(cfg.get("players"), dict)
+            self.assertGreater(len(cfg["players"]), 0)
+
+    def test_load_config_preserves_explicit_empty_players_vs_missing_key(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_file = Path(tmp) / "config.json"
+
+            # Explicit empty players dict -> preserve {}
+            cfg_file.write_text(json.dumps({"players": {}, "save_dir": "/tmp/v"}), encoding="utf-8")
+            with mock.patch.object(storage, "CONFIG_FILE", cfg_file):
+                cfg_empty = storage._load_config()
+            self.assertEqual(cfg_empty["players"], {})
+            self.assertEqual(cfg_empty["save_dir"], "/tmp/v")
+
+            # Missing players key -> seed defaults
+            cfg_file.write_text(json.dumps({"save_dir": "/tmp/v"}), encoding="utf-8")
+            with mock.patch.object(storage, "CONFIG_FILE", cfg_file):
+                cfg_missing = storage._load_config()
+            self.assertIsInstance(cfg_missing["players"], dict)
+            self.assertGreater(len(cfg_missing["players"]), 0)
 
 
 if __name__ == "__main__":
