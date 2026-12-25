@@ -300,6 +300,16 @@ class SettingsFlyout(QFrame):
         r_export.clicked.connect(lambda: self._run_and_close("export_diagnostics"))
         outer.addWidget(r_export)
 
+        r_restart = _FlyoutRow(
+            "热重启监听",
+            chevron=True,
+            tooltip="切换网络或休眠唤醒后，重新绑定当前网卡并重启投屏监听",
+            enabled=bool(state.get("running", False)),
+            parent=self,
+        )
+        r_restart.clicked.connect(lambda: self._run_and_close("hot_restart"))
+        outer.addWidget(r_restart)
+
         self.adjustSize()
 
     def _run_and_close(self, key: str) -> None:

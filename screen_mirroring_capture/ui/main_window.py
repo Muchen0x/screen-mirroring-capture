@@ -32,7 +32,7 @@ from PySide6.QtWidgets import (
 from .. import PROTOCOLS, capture
 from ..media import _format_stream_info, _make_playlist_item
 from ..net import get_lan_ip, list_adapters
-from ..services import PlayerService, ProbeService, RecorderService
+from ..services import NetworkHealthMonitor, PlayerService, ProbeService, RecorderService
 from ..single_instance import (
     EXIT_ALREADY_RUNNING,
     SingleInstance,
@@ -153,6 +153,7 @@ class _WorkerBridge(QObject):
     recordProgress = Signal(str, int)          # (status_text, pct 0..100 or -1)
     recordFinished = Signal(bool, str, str)    # (ok, message, output_path)
     mpvExited = Signal(int)                    # generation
+    networkHealthEvent = Signal(object)        # NetworkChangeEvent
     activateRequested = Signal()
 
 class MainWindow(FramelessWindow):
@@ -181,6 +182,9 @@ class MainWindow(FramelessWindow):
         self._player_bar_ctrl = PlayerBarController(self)
         self._recorder_service = RecorderService()
         self._probe_service = ProbeService()
+        self._net_monitor = NetworkHealthMonitor(
+            on_event=lambda ev: self._bridge.networkHealthEvent.emit(ev),
+        )
 
         self._current_url = ""
         self._current_remark = ""
@@ -246,6 +250,7 @@ class MainWindow(FramelessWindow):
         self._bridge.recordProgress.connect(self._on_record_progress)
         self._bridge.recordFinished.connect(self._on_record_finished)
         self._bridge.mpvExited.connect(self._player_bar_ctrl.on_mpv_exited)
+        self._bridge.networkHealthEvent.connect(self._capture_ctrl.on_network_health_event)
         self._bridge.activateRequested.connect(self._bring_to_front)
 
         self._refresh_adapters_data()
@@ -726,6 +731,7 @@ class MainWindow(FramelessWindow):
             "toggle_minimize_to_tray": lambda v: self._set_cfg("minimize_to_tray", bool(v)),
             "run_diagnostics": self._run_diagnostics_dialog,
             "export_diagnostics": self._export_diagnostics_bundle,
+            "hot_restart": lambda: self._capture_ctrl.hot_restart_capture("手动热重启"),
         }
 
         fly = SettingsFlyout(callbacks, state, self)
@@ -943,6 +949,19 @@ class MainWindow(FramelessWindow):
         QApplication.clipboard().setText(text)
         self._toast.show_message(toast)
 
+    def nativeEvent(self, event_type, message):
+        if sys.platform == "win32" and event_type in (b"windows_generic_MSG", "windows_generic_MSG"):
+            try:
+                from ctypes import wintypes
+
+                msg = wintypes.MSG.from_address(int(message))
+                # WM_POWERBROADCAST (0x0218): PBT_APMRESUMEAUTOMATIC (0x0012) / PBT_APMRESUMESUSPEND (0x0007)
+                if msg.message == 0x0218 and msg.wParam in (0x0012, 0x0007):
+                    self._net_monitor.notify_power_resume()
+            except Exception:
+                pass
+        return super().nativeEvent(event_type, message)
+
     def closeEvent(self, event) -> None:
         if not self._quitting and self._config.get("minimize_to_tray", False):
             event.ignore()
@@ -962,6 +981,8 @@ class MainWindow(FramelessWindow):
                 return
 
         self._closing = True
+        self._capture_ctrl.cancel_hot_restart()
+        self._net_monitor.stop()
         self._stop_event.set()
         if self._capture_thread and self._capture_thread.is_alive():
             self._capture_thread.join(timeout=1.5)

@@ -52,6 +52,8 @@ class CaptureController:
 
     def __init__(self, window: MainWindow) -> None:
         self._w = window
+        self._hot_restarting = False
+        self._pending_hot_restart = False
 
     def refresh_adapters_data(self) -> None:
         w = self._w
@@ -329,6 +331,7 @@ class CaptureController:
         mode_txt = "持续监听中" if w._continuous_event.is_set() else "等待投屏"
         w._tray.setToolTip(f"投屏捕获 · {mode_txt} ({bind_ip})")
         self.sync_receiver_header()
+        w._net_monitor.start(initial_ip=bind_ip)
 
     def on_capture_failed(self, err: str) -> None:
         w = self._w
@@ -336,6 +339,7 @@ class CaptureController:
 
     def on_capture_stopped(self) -> None:
         w = self._w
+        w._net_monitor.stop()
         w._running = False
         w._active_bind_ip = ""
         w._start_btn.set_mode("idle")
@@ -344,9 +348,57 @@ class CaptureController:
         if w._start_error:
             w._tray.setToolTip("投屏捕获 · 启动失败")
             w._toast.show_message(f"启动失败：{w._start_error}")
+            self._pending_hot_restart = False
+            self._hot_restarting = False
         else:
             w._tray.setToolTip("投屏捕获 · 未监听")
         self.sync_receiver_header()
+
+        if self._pending_hot_restart:
+            self._pending_hot_restart = False
+            if w._closing:
+                self._hot_restarting = False
+                return
+            w._refresh_adapters_data()
+            QTimer.singleShot(150, self._finish_hot_restart)
+
+    def _finish_hot_restart(self) -> None:
+        w = self._w
+        self._hot_restarting = False
+        if w._closing or w._running:
+            return
+        w._start_capture()
+
+    def cancel_hot_restart(self) -> None:
+        self._pending_hot_restart = False
+        self._hot_restarting = False
+
+    def hot_restart_capture(self, reason: str = "") -> bool:
+        """Safely stop and re-bind active receivers (guarded against re-entrancy)."""
+        w = self._w
+        if w._closing or not w._running or self._hot_restarting:
+            return False
+        self._hot_restarting = True
+        self._pending_hot_restart = True
+        msg = f"{reason}，正在热重启监听…" if reason else "正在热重启监听…"
+        log.info("触发热重启监听：%s", reason or "手动")
+        w._toast.show_message(msg)
+        self.stop_capture()
+        return True
+
+    def on_network_health_event(self, event) -> None:
+        """React to LAN IP change or system sleep/resume while capture is active."""
+        w = self._w
+        if w._closing or not w._running:
+            return
+        detail = getattr(event, "detail", "") or "网络环境变化"
+        log.warning("网络自愈监控触发：%s", detail)
+        w._refresh_adapters_data()
+        auto_heal = bool(w._config.get("auto_hot_restart", True))
+        if auto_heal and (w._continuous_event.is_set() or getattr(event, "kind", "") in ("network_changed", "sleep_resume")):
+            self.hot_restart_capture(detail)
+        else:
+            w._toast.show_message(f"{detail}（可在 ☰ 更多中热重启监听）")
 
     def on_url_captured(self, url: str) -> None:
         w = self._w
