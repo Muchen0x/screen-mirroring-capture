@@ -34,9 +34,6 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
-legacy-tk = [
-    "pywin32>=306; sys_platform == 'win32'",
-]
 dev = [
     "ruff>=0.8.0",
     "pyinstaller>=6.10.0",
@@ -49,7 +46,7 @@ Issues = "https://github.com/Muchen0x/screen-mirroring-capture/issues"
 
 [project.scripts]
 screen-mirroring-capture = "screen_mirroring_capture.__main__:main"
-screen-mirroring-capture-gui = "screen_mirroring_capture.gui:run"
+screen-mirroring-capture-gui = "screen_mirroring_capture.ui.main_window:main"
 
 [tool.ruff]
 target-version = "py310"

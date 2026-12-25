@@ -1,9 +1,7 @@
-"""Lightweight GUI entry point and backward-compatible helper re-exports.
+"""Lightweight PySide6 GUI entry point and backward-compatible helper re-exports.
 
-Launches the modern PySide6 Media Stream Workbench by default without importing
-``tkinter`` or legacy Tk modules. Set ``SMC_FORCE_TK=1`` (or run in an
-environment without PySide6) to lazily load the legacy tkinter UI from
-``screen_mirroring_capture.gui_tk``.
+Launches the modern PySide6 Media Stream Workbench directly via
+``screen_mirroring_capture.ui.main_window``.
 
 Launch with::
 
@@ -12,9 +10,6 @@ Launch with::
 """
 
 from __future__ import annotations
-
-import logging
-import os
 
 from . import PROTOCOLS, capture
 from .media import (
@@ -79,42 +74,15 @@ from .storage import (
     _seed_default_players,
 )
 
-log = logging.getLogger(__name__)
-
-
-def _run_tk_legacy() -> None:
-    """Lazily import and run the legacy tkinter GUI."""
-    from .gui_tk import _run_tk_legacy as _legacy_entry
-
-    _legacy_entry()
-
-
 def run() -> None:
-    """Entry point for the GUI.
+    """Entry point for the PySide6 Media Stream Workbench GUI."""
+    from .ui.main_window import main as _main
 
-    Launches the modern PySide6 Media Stream Workbench by default, falling back
-    to the legacy tkinter interface only when PySide6 is unavailable or
-    ``SMC_FORCE_TK=1`` is set.
-    """
-    if os.environ.get("SMC_FORCE_TK") != "1":
-        try:
-            from .ui.main_window import run_app
-        except ImportError:
-            log.warning("未检测到 PySide6，回退到旧版 tkinter 界面")
-        else:
-            run_app()
-            return
-    _run_tk_legacy()
+    _main()
 
 
-def __getattr__(name: str):
-    """Lazily forward legacy Tk symbols (e.g. App, HistoryDialog) to gui_tk."""
-    from . import gui_tk
-
-    if hasattr(gui_tk, name):
-        return getattr(gui_tk, name)
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+main = run
 
 
 if __name__ == "__main__":
-    run()
+    main()

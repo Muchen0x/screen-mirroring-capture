@@ -436,6 +436,7 @@ class TestStage14To16Resilience(unittest.TestCase):
             "import sys\n"
             "import screen_mirroring_capture.gui as g\n"
             "assert callable(g.run)\n"
+            "assert g.main is g.run\n"
             "assert callable(g._parse_port)\n"
             "forbidden = ('tkinter', 'screen_mirroring_capture.gui_tk', "
             "'screen_mirroring_capture.dialogs', 'screen_mirroring_capture.widgets')\n"
@@ -449,6 +450,47 @@ class TestStage14To16Resilience(unittest.TestCase):
             timeout=15,
         )
         self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
+
+    def test_legacy_tkinter_stack_retired_and_gui_routes_to_pyside6(self) -> None:
+        import ast
+        import screen_mirroring_capture
+        import screen_mirroring_capture.gui as gui_mod
+        from screen_mirroring_capture.ui import main_window as mw_mod
+
+        pkg_dir = Path(screen_mirroring_capture.__file__).resolve().parent
+        # Top-level legacy Tk files must be removed
+        for legacy in ("gui_tk.py", "dialogs.py", "widgets.py"):
+            self.assertFalse((pkg_dir / legacy).exists(), f"legacy Tk file still exists: {legacy}")
+
+        # PySide6 ui/dialogs.py and ui/widgets/ must remain intact
+        self.assertTrue((pkg_dir / "ui" / "dialogs.py").is_file())
+        self.assertTrue((pkg_dir / "ui" / "widgets" / "__init__.py").is_file())
+
+        # Zero executable tkinter imports and zero SMC_FORCE_TK references across package
+        for py_file in pkg_dir.rglob("*.py"):
+            src = py_file.read_text(encoding="utf-8")
+            self.assertNotIn("SMC_FORCE_TK", src, f"SMC_FORCE_TK residue found in {py_file}")
+            tree = ast.parse(src, filename=str(py_file))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        self.assertFalse(
+                            alias.name == "tkinter" or alias.name.startswith("tkinter."),
+                            f"tkinter import found at {py_file}:{node.lineno}",
+                        )
+                elif isinstance(node, ast.ImportFrom):
+                    mod = node.module or ""
+                    self.assertFalse(
+                        mod == "tkinter" or mod.startswith("tkinter."),
+                        f"tkinter from-import found at {py_file}:{node.lineno}",
+                    )
+
+        # gui.main / gui.run directly invoke ui.main_window.main
+        self.assertIs(gui_mod.main, gui_mod.run)
+        self.assertIs(mw_mod.main, mw_mod.run_app)
+        with mock.patch.object(mw_mod, "main") as mock_main:
+            gui_mod.main()
+            mock_main.assert_called_once_with()
 
     def test_load_recent_logs_chunked_tail_read(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

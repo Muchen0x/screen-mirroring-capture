@@ -971,3 +971,6 @@ def run_app() -> None:
         _uninstall_exception_hooks()
         _disable_crash_faulthandler(crash_fh)
     sys.exit(code)
+
+
+main = run_app

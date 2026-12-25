@@ -85,14 +85,14 @@ examples:
     parser.add_argument(
         "--gui",
         action="store_true",
-        help="launch graphical interface",
+        help="launch PySide6 graphical interface",
     )
     args = parser.parse_args()
 
     if args.gui:
-        from screen_mirroring_capture.gui import run
+        from screen_mirroring_capture.ui.main_window import main as run_gui
 
-        run()
+        run_gui()
         return
 
     if args.verbose:
