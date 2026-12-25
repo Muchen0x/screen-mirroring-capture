@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import faulthandler
 import logging
 import os
@@ -13,12 +14,11 @@ from datetime import datetime
 from pathlib import Path
 from typing import TextIO
 
-from PySide6.QtCore import QObject, QPoint, QPointF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QAction
+from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QAction, QCursor, QIcon
 from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
-    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QSizePolicy,
     QSystemTrayIcon,
+    QToolTip,
     QVBoxLayout,
     QWidget,
 )
@@ -51,6 +52,10 @@ from ..storage import (
     _cleanup_stale_files,
     _find_tool,
     _get_ipc_mode,
+    _get_player_icon,
+    _get_player_manual_protocol,
+    _get_player_path,
+    _get_player_protocol,
     _load_config,
     _load_history,
     _merge_session_to_history,
@@ -59,20 +64,32 @@ from ..storage import (
     _save_history,
 )
 from .controls import (
+    AddPlayerButton,
     CardFrame,
     IconButton,
-    ModeChip,
+    PlayerFlowArea,
+    PlayerIconButton,
     ProtocolChip,
     RoundButton,
-    RunNoteLabel,
     SeamSplitter,
     StartButton,
+    StreamInfoBar,
     ToastOverlay,
 )
-from .dialogs import PlayerDialog, PortsDialog, RecordDialog, ask_text, ask_yes_no, show_notice
+from .dialogs import PortsDialog, RecordDialog, _PlayerEditDialog, ask_text, ask_yes_no, show_notice
 from .flyout import SettingsFlyout, _clamp_to_screen
 from .frameless import FramelessWindow, GlobalInteractionFilter
 from .log_panel import LogPanel, QtLogHandler
+from .queue_window import (
+    DockEdge,
+    QueueWindow,
+    _win32_get_window_rect,
+    _win32_set_window_pos,
+    compute_docked_bounds,
+    detect_dock,
+    get_win32_window_rect,
+    resolve_initial_bounds,
+)
 from .stream_list import StreamListPanel, _item_uid
 from .theme import (
     ACCENT,
@@ -84,23 +101,27 @@ from .theme import (
     ERROR,
     RADIUS_SM,
     SUCCESS,
+    TEXT_BUTTON,
     TEXT_MUTED,
     TEXT_PRIMARY,
     TEXT_SECONDARY,
     WARNING,
+    CompactToolTipStyle,
     app_icon,
     build_app_stylesheet,
+    build_light_palette,
+    make_vector_icon,
+    resolve_player_icon,
     ui_font,
+    wrap_url_lines,
 )
 
 APP_TITLE = "投屏捕获 · screen-mirroring-capture"
 log = logging.getLogger(__name__)
 
-_WIDE_THRESHOLD = 820
-
 
 def _format_stream_summary(info: dict) -> str:
-    """Format parsed stream info (or error dict) into a single display line."""
+    """Format parsed stream info (or error dict) for adaptive single/multi-line display."""
     if not info:
         return "视频流"
     if "error" in info:
@@ -129,8 +150,8 @@ class MainWindow(FramelessWindow):
 
     def __init__(self) -> None:
         super().__init__(APP_TITLE, show_min=True, show_max=True, resizable=True)
-        self.resize(560, 640)
-        self.setMinimumSize(460, 420)
+        self.resize(540, 460)
+        self.setMinimumSize(0, 0)
 
         self._config: dict = _load_config()
         self._running = False
@@ -139,6 +160,9 @@ class MainWindow(FramelessWindow):
         self._start_error = ""
 
         self._stop_event = threading.Event()
+        self._continuous_event = threading.Event()
+        if bool(self._config.get("continuous", False)):
+            self._continuous_event.set()
         self._capture_thread: threading.Thread | None = None
 
         self._player_service = PlayerService(on_mpv_exited=lambda gen: self._bridge.mpvExited.emit(gen))
@@ -158,6 +182,7 @@ class MainWindow(FramelessWindow):
         self._adapter_map: dict[str, str] = {}
         self._adapter_labels: list[str] = []
         self._bind_ip: str = self._config.get("bind_ip", "")
+        self._active_bind_ip: str = ""
         self._device_name: str = self._config.get("device_name", "screen-mirroring-capture")
 
         self._proto_enabled: dict[str, bool] = {}
@@ -168,12 +193,36 @@ class MainWindow(FramelessWindow):
             self._proto_enabled[proto] = bool(pc.get("enabled", True))
             self._proto_ports[proto] = _parse_port(pc.get("port", _DEFAULT_PORTS[proto])) or _DEFAULT_PORTS[proto]
 
-        self._is_wide_layout = False
-        self._log_visible = True
+        self._bottom_panel_kind: str = "queue" if self._config.get("bottom_panel") == "queue" else "log"
+        self._bottom_visible = True
+        self._log_visible = self._bottom_panel_kind == "log"
+        self._saved_bottom_height = 150
         self._saved_log_height = 150
+        self._saved_queue_visible = bool(self._config.get("queue_window_visible", False))
+        raw_qb = self._config.get("queue_window_bounds")
+        self._saved_queue_bounds = (
+            QRect(int(raw_qb[0]), int(raw_qb[1]), int(raw_qb[2]), int(raw_qb[3]))
+            if isinstance(raw_qb, (list, tuple)) and len(raw_qb) == 4
+            else QRect()
+        )
+        raw_edge = str(self._config.get("queue_dock_edge", DockEdge.RIGHT.value))
+        try:
+            self._queue_dock_edge = DockEdge(raw_edge)
+        except ValueError:
+            self._queue_dock_edge = DockEdge.RIGHT
+        self._queue_dock_offset = int(self._config.get("queue_dock_offset", 0) or 0)
+        self._queue_dock_offset_phys: int | None = None
+        self._queue_restore_on_tray = False
+        self._queue_restore_on_minimize = False
+        self._first_show_done = False
+
         self._flyout: SettingsFlyout | None = None
         self._last_flyout_close_ms = 0.0
+        self._last_adapter_menu_close_ms = 0.0
         self._log_handler: QtLogHandler | None = None
+        self._player_icon_cache: dict[tuple[str, str], QIcon] = {}
+        self._drag_player_btn: PlayerIconButton | None = None
+        self._drag_initial_order: list[str] = []
 
         self._bridge = _WorkerBridge(self)
         self._bridge.urlCaptured.connect(self._on_url_captured)
@@ -206,15 +255,22 @@ class MainWindow(FramelessWindow):
         self._btn_tray.clicked.connect(self._hide_to_tray)
         self.title_bar.add_action_widget(self._btn_tray)
 
+        self._btn_queue_toggle = IconButton("queue_on", size=26, icon_size=13, parent=self.title_bar)
+        self._btn_queue_toggle.setToolTip("显示播放队列窗口")
+        self._btn_queue_toggle.clicked.connect(self._toggle_queue_window)
+        self._btn_queue_toggle.rightClicked.connect(lambda: self._on_panel_button_right_click("queue"))
+        self.title_bar.add_action_widget(self._btn_queue_toggle)
+
         self._btn_log_toggle = IconButton("log_off", size=26, icon_size=13, parent=self.title_bar)
         self._btn_log_toggle.setToolTip("收起底部日志面板")
         self._btn_log_toggle.clicked.connect(self._toggle_log_panel)
+        self._btn_log_toggle.rightClicked.connect(lambda: self._on_panel_button_right_click("log"))
         self.title_bar.add_action_widget(self._btn_log_toggle)
 
-        self._btn_players = IconButton("settings_gear", size=26, icon_size=13, parent=self.title_bar)
-        self._btn_players.setToolTip("播放器管理")
-        self._btn_players.clicked.connect(self._open_player_dialog)
-        self.title_bar.add_action_widget(self._btn_players)
+        self._btn_record = IconButton("record", size=26, icon_size=13, parent=self.title_bar)
+        self._btn_record.setToolTip("录制当前视频流")
+        self._btn_record.clicked.connect(self._on_record_click)
+        self.title_bar.add_action_widget(self._btn_record)
 
         self._btn_more = IconButton("more", size=26, icon_size=13, parent=self.title_bar)
         self._btn_more.setToolTip("更多设置")
@@ -232,24 +288,42 @@ class MainWindow(FramelessWindow):
 
         # Top workspace container
         top_pane = QWidget(self._splitter)
-        top_pane.setStyleSheet(f"background-color: {BG_SURFACE};")
+        top_pane.setObjectName("TopPane")
+        top_pane.setStyleSheet(f"QWidget#TopPane {{ background-color: {BG_SURFACE}; }}")
+        self._top_pane = top_pane
         top_lay = QVBoxLayout(top_pane)
-        top_lay.setContentsMargins(10, 4, 10, 6)
-        top_lay.setSpacing(8)
+        top_lay.setContentsMargins(5, 0, 5, 5)
+        top_lay.setSpacing(6)
 
         # 1) Receiver Control Header (tailored for screen-casting receiver)
-        top_lay.addWidget(self._build_receiver_header(top_pane))
+        self._receiver_card = self._build_receiver_header(top_pane)
+        top_lay.addWidget(self._receiver_card)
 
-        # 2) Responsive Workbench Area (1-col vertical <820px, 2-col horizontal >=820px)
-        self._workbench_host = QWidget(top_pane)
-        self._workbench_host.setStyleSheet("background: transparent;")
-        self._workbench_grid = QGridLayout(self._workbench_host)
-        self._workbench_grid.setContentsMargins(0, 0, 0, 0)
-        self._workbench_grid.setHorizontalSpacing(8)
-        self._workbench_grid.setVerticalSpacing(8)
+        # 2) Hero Stream Workbench Card (compact single-column main window)
+        self._hero_card = self._build_hero_card(top_pane)
+        top_lay.addWidget(self._hero_card)
+        top_lay.addStretch(1)
 
-        self._hero_card = self._build_hero_card(self._workbench_host)
-        self._stream_list = StreamListPanel(self._workbench_host)
+        self._splitter.addWidget(top_pane)
+        self._splitter.setCollapsible(0, False)
+
+        # 3) Independent PotPlayer-style magnetic-docking Queue/History window
+        self._queue_window = QueueWindow("播放队列")
+        self._queue_window.anchor_bounds_provider = lambda: (
+            QRect(self.frameGeometry()) if (self.isVisible() and not self.isMinimized()) else QRect()
+        )
+        self._queue_window.anchor_physical_bounds_provider = lambda: (
+            get_win32_window_rect(self) if (self.isVisible() and not self.isMinimized()) else QRect()
+        )
+        self._queue_window.userHidden.connect(self._on_queue_window_user_hidden)
+        self._queue_window.boundsCommitted.connect(self._on_queue_window_bounds_committed)
+        self._queue_window.activated.connect(self._surface_main_behind_docked_queue_window)
+
+        self._popup_slot_lay = QVBoxLayout(self._queue_window.host_widget)
+        self._popup_slot_lay.setContentsMargins(0, 0, 0, 0)
+        self._popup_slot_lay.setSpacing(0)
+
+        self._stream_list = StreamListPanel(self._queue_window.host_widget)
         self._stream_list.itemSelected.connect(self._on_list_item_selected)
         self._stream_list.playItem.connect(self._on_list_item_play)
         self._stream_list.playItemWithPlayer.connect(lambda n, it: self._play_single_url(n, it.get("url", "")))
@@ -259,98 +333,125 @@ class MainWindow(FramelessWindow):
         self._stream_list.addToQueue.connect(self._on_history_add_to_queue)
         self._stream_list.deleteItem.connect(self._on_list_item_delete)
         self._stream_list.dedupeQueueRequested.connect(self._dedupe_queue)
+        self._stream_list.toggleAutoDedupeRequested.connect(self._toggle_auto_dedupe)
         self._stream_list.toggleIpcModeRequested.connect(self._toggle_ipc_mode)
         self._stream_list.clearRequested.connect(self._clear_list)
 
-        self._apply_workbench_layout(wide=False)
-        top_lay.addWidget(self._workbench_host, 1)
+        # 4) Bottom collapsible slot (hosts either LogPanel or StreamListPanel)
+        self._bottom_slot = QWidget(self._splitter)
+        self._bottom_slot.setObjectName("BottomSlot")
+        self._bottom_slot.setStyleSheet(f"QWidget#BottomSlot {{ background-color: {BG_SURFACE}; }}")
+        self._bottom_slot_lay = QVBoxLayout(self._bottom_slot)
+        self._bottom_slot_lay.setContentsMargins(0, 0, 0, 0)
+        self._bottom_slot_lay.setSpacing(0)
 
-        self._splitter.addWidget(top_pane)
-
-        # 3) Bottom collapsible log panel
-        self._log_panel = LogPanel(self._splitter)
+        self._log_panel = LogPanel(self._bottom_slot)
         self._log_panel.clearRequested.connect(self._on_clear_log_requested)
-        self._splitter.addWidget(self._log_panel)
-        self._splitter.setStretchFactor(0, 4)
+        self._splitter.addWidget(self._bottom_slot)
+        self._splitter.setStretchFactor(0, 3)
         self._splitter.setStretchFactor(1, 1)
-        self._splitter.setSizes([460, self._saved_log_height])
+        self._splitter.setSizes([280, self._saved_bottom_height])
+
+        self._mount_panels_to_slots()
+        self._sync_panel_buttons()
 
     def _build_receiver_header(self, parent: QWidget) -> QWidget:
-        box = QWidget(parent)
-        box.setStyleSheet("background: transparent;")
-        lay = QHBoxLayout(box)
-        lay.setContentsMargins(2, 0, 2, 2)
-        lay.setSpacing(10)
+        card = CardFrame(parent)
+        lay = QHBoxLayout(card)
+        lay.setContentsMargins(12, 9, 12, 9)
+        lay.setSpacing(12)
 
-        self._start_btn = StartButton(size=38, parent=box)
-        self._start_btn.setToolTip("开始/停止投屏监听")
-        self._start_btn.clicked.connect(self._toggle_capture)
-        lay.addWidget(self._start_btn)
-
-        # Two compact receiver status lines
+        # Left: clean 3-row hierarchy (device name / adapter / protocols + continuous)
         info_col = QVBoxLayout()
         info_col.setContentsMargins(0, 0, 0, 0)
-        info_col.setSpacing(3)
+        info_col.setSpacing(5)
 
-        # Line 1: dynamic status + clickable device name
-        line1 = QHBoxLayout()
-        line1.setContentsMargins(0, 0, 0, 0)
-        line1.setSpacing(6)
-        self._status_note = RunNoteLabel("已停止", TEXT_SECONDARY, box)
-        line1.addWidget(self._status_note, 1)
+        # Row 1: borderless bold device name
+        row1 = QHBoxLayout()
+        row1.setContentsMargins(0, 0, 0, 0)
+        row1.setSpacing(6)
 
-        self._btn_dev_name = RoundButton(self._device_name, variant="subtle", height=20, parent=box)
+        self._btn_dev_name = RoundButton(self._device_name, variant="subtle", height=24, parent=card)
         self._btn_dev_name.setToolTip("当前伪装设备名（点击修改）")
+        self._btn_dev_name.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
+        self._btn_dev_name.setMinimumWidth(80)
+        self._btn_dev_name.setMaximumWidth(260)
         self._btn_dev_name.setStyleSheet(
-            f"QPushButton {{ background: transparent; color: {TEXT_SECONDARY}; border: none; "
-            f"border-radius: 5px; padding: 0 5px; font-size: 8.3pt; }}"
-            f"QPushButton:hover {{ background-color: rgba(0,0,0,0.05); color: {TEXT_PRIMARY}; }}"
+            f"QPushButton {{ background-color: transparent; color: {TEXT_PRIMARY}; "
+            f"border: 1px solid transparent; border-radius: {RADIUS_SM}px; padding: 0 5px; "
+            f"font-size: 9.8pt; font-weight: bold; text-align: left; }}"
+            f"QPushButton:hover {{ background-color: #F1F5FA; color: {ACCENT}; }}"
+            f"QPushButton:pressed {{ background-color: #E6EFFA; color: {ACCENT}; }}"
+            f"QPushButton:disabled {{ background-color: transparent; color: #8A8F98; }}"
         )
         self._btn_dev_name.clicked.connect(self._edit_device_name)
-        line1.addWidget(self._btn_dev_name)
-        info_col.addLayout(line1)
+        row1.addWidget(self._btn_dev_name)
+        row1.addStretch(1)
+        info_col.addLayout(row1)
 
-        # Line 2: adapter selector pill + protocol chips
-        line2 = QHBoxLayout()
-        line2.setContentsMargins(0, 0, 0, 0)
-        line2.setSpacing(5)
+        # Row 2: adapter selector on its own row
+        row2 = QHBoxLayout()
+        row2.setContentsMargins(0, 0, 0, 0)
+        row2.setSpacing(6)
 
-        self._btn_adapter = RoundButton("自动检测 ▾", variant="outline", height=22, parent=box)
+        self._btn_adapter = RoundButton("自动检测 ▾", variant="outline", height=24, parent=card)
         self._btn_adapter.setToolTip("点击切换监听网卡或刷新网络适配器")
+        self._btn_adapter.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         self._btn_adapter.setStyleSheet(
-            f"QPushButton {{ background-color: #FFFFFF; color: {TEXT_SECONDARY}; "
-            f"border: 1px solid {BORDER_COLOR}; border-radius: {RADIUS_SM}px; padding: 0 7px; font-size: 8.2pt; }}"
-            f"QPushButton:hover {{ border-color: #AEB6C2; color: {TEXT_PRIMARY}; }}"
-            f"QPushButton:disabled {{ background-color: #F4F5F7; color: #A0A0A0; }}"
+            f"QPushButton {{ background-color: #F6F7F9; color: {TEXT_PRIMARY}; "
+            f"border: 1px solid #E2E6ED; border-radius: {RADIUS_SM}px; padding: 0 8px; font-size: 8.2pt; }}"
+            f"QPushButton:hover {{ background-color: #EEF3F9; border-color: #C5D4E6; color: {TEXT_PRIMARY}; }}"
+            f"QPushButton:disabled {{ background-color: #F4F5F7; border-color: #E5E9F0; color: #6E7681; }}"
         )
         self._btn_adapter.clicked.connect(self._open_adapter_menu)
-        line2.addWidget(self._btn_adapter)
+        row2.addWidget(self._btn_adapter)
+        row2.addStretch(1)
+        info_col.addLayout(row2)
+
+        # Row 3: protocol segmented tray + continuous tray chip
+        row3 = QHBoxLayout()
+        row3.setContentsMargins(0, 0, 0, 0)
+        row3.setSpacing(6)
+
+        proto_tray = QWidget(card)
+        proto_tray.setObjectName("ProtocolTray")
+        proto_tray.setFixedHeight(24)
+        proto_tray.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        proto_tray.setStyleSheet(
+            f"QWidget#ProtocolTray {{ background-color: #F2F4F7; border: 1px solid #E2E6ED; border-radius: {RADIUS_SM}px; }}"
+        )
+        tray_lay = QHBoxLayout(proto_tray)
+        tray_lay.setContentsMargins(2, 1, 2, 1)
+        tray_lay.setSpacing(2)
 
         self._proto_chips: dict[str, ProtocolChip] = {}
         labels = {"dlna": "DLNA", "airplay": "AirPlay", "cast": "Cast"}
         for proto in PROTOCOLS:
-            chip = ProtocolChip(labels[proto], self._proto_ports[proto], active=self._proto_enabled[proto], parent=box)
+            chip = ProtocolChip(labels[proto], self._proto_ports[proto], active=self._proto_enabled[proto], parent=proto_tray)
             chip.clicked.connect(lambda _=False, p=proto: self._toggle_protocol(p))
             chip.rightClicked.connect(lambda _pos, p=proto: self._edit_single_port(p))
-            line2.addWidget(chip)
+            tray_lay.addWidget(chip)
             self._proto_chips[proto] = chip
+        row3.addWidget(proto_tray)
+        row3.addStretch(1)
 
-        line2.addStretch(1)
-        info_col.addLayout(line2)
+        info_col.addLayout(row3)
         lay.addLayout(info_col, 1)
 
-        # Right: persisted continuous capture mode pill
-        self._continuous_chip = ModeChip(
-            "∞ 持续",
-            checked=bool(self._config.get("continuous", False)),
-            height=26,
-            parent=box,
+        # Right: icon-only circular recessed-tray Start/Stop button
+        self._start_btn = StartButton(
+            width=54,
+            height=54,
+            label_mode=True,
+            continuous=bool(self._config.get("continuous", False)),
+            parent=card,
         )
-        self._continuous_chip.setToolTip("持续捕获模式：抓到流后不自动停止监听，适合连续投屏")
-        self._continuous_chip.clicked.connect(self._on_continuous_toggled)
-        lay.addWidget(self._continuous_chip)
+        self._start_btn.clicked.connect(self._toggle_capture)
+        self._start_btn.rightClicked.connect(lambda _pos: self._toggle_continuous_mode())
+        self._sync_start_btn_tooltip()
+        lay.addWidget(self._start_btn, 0, Qt.AlignVCenter)
 
-        return box
+        return card
 
     def _build_hero_card(self, parent: QWidget) -> CardFrame:
         card = CardFrame(parent)
@@ -373,78 +474,40 @@ class MainWindow(FramelessWindow):
         row_url.addWidget(self._btn_copy)
         v.addLayout(row_url)
 
-        # Row 2: Stream metadata pills + inline editable remark (hidden when no URL)
+        # Row 2: Stream metadata pill (hidden when no URL; single-line when wide, wraps when narrow)
         self._meta_row_widget = QWidget(card)
-        self._meta_row_widget.setStyleSheet("background: transparent;")
+        self._meta_row_widget.setObjectName("MetaRow")
+        self._meta_row_widget.setStyleSheet("QWidget#MetaRow { background: transparent; }")
         meta_lay = QHBoxLayout(self._meta_row_widget)
         meta_lay.setContentsMargins(0, 0, 0, 0)
-        meta_lay.setSpacing(6)
+        meta_lay.setSpacing(0)
 
-        self._lbl_stream_info = QLabel("", self._meta_row_widget)
+        self._lbl_stream_info = StreamInfoBar(self._meta_row_widget)
         self._lbl_stream_info.setFont(ui_font(8.3))
-        self._lbl_stream_info.setStyleSheet(
-            f"color: {ACCENT}; background-color: {ACCENT_SOFT}; "
-            f"border-radius: 5px; padding: 2px 7px;"
-        )
+        self._lbl_stream_info.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        self._lbl_stream_info.recordClicked.connect(self._on_record_click)
         self._lbl_stream_info.setVisible(False)
-        meta_lay.addWidget(self._lbl_stream_info)
-
-        meta_lay.addStretch(1)
-
-        self._btn_remark = RoundButton("+ 备注", variant="subtle", height=22, parent=self._meta_row_widget)
-        self._btn_remark.setToolTip("点击原地添加或修改备注")
-        self._btn_remark.setStyleSheet(
-            f"QPushButton {{ background-color: {BG_SUBTLE}; color: {TEXT_SECONDARY}; "
-            f"border: 1px solid {DIVIDER_COLOR}; border-radius: 5px; padding: 0 7px; font-size: 8.2pt; }}"
-            f"QPushButton:hover {{ color: {TEXT_PRIMARY}; border-color: {BORDER_COLOR}; }}"
-        )
-        self._btn_remark.clicked.connect(self._begin_inline_remark_edit)
-        meta_lay.addWidget(self._btn_remark)
-
-        self._remark_edit = QLineEdit(self._meta_row_widget)
-        self._remark_edit.setPlaceholderText("输入备注，回车保存…")
-        self._remark_edit.setFixedHeight(22)
-        self._remark_edit.setMaximumWidth(180)
-        self._remark_edit.setVisible(False)
-        self._remark_edit.returnPressed.connect(self._commit_inline_remark)
-        self._remark_edit.editingFinished.connect(self._commit_inline_remark)
-        meta_lay.addWidget(self._remark_edit)
+        meta_lay.addWidget(self._lbl_stream_info, 1)
 
         v.addWidget(self._meta_row_widget)
 
-        # Row 3: Action bar (Players + Auto-play toggle | Record button)
-        row_act = QHBoxLayout()
-        row_act.setContentsMargins(0, 0, 0, 0)
-        row_act.setSpacing(6)
-
-        self._players_layout = QHBoxLayout()
-        self._players_layout.setContentsMargins(0, 0, 0, 0)
-        self._players_layout.setSpacing(5)
-        row_act.addLayout(self._players_layout)
-
-        self._auto_play_chip = ModeChip(
-            "自动",
-            checked=bool(self._config.get("auto_play", False)),
-            height=26,
+        # Row 3: Full-width flowing player icons + '+' button (max 2 visible rows)
+        self._players_area = PlayerFlowArea(
+            max_rows=2,
+            row_height=34,
+            h_spacing=5,
+            v_spacing=5,
             parent=card,
         )
-        self._auto_play_chip.setToolTip("开启后捕获到链接立即使用默认播放器播放（在 ☰ 更多 中指定目标播放器）")
-        self._auto_play_chip.clicked.connect(self._on_auto_play_toggled)
-        row_act.addWidget(self._auto_play_chip)
-
-        row_act.addStretch(1)
-
-        self._btn_record = RoundButton("● 录制", variant="outline", height=26, parent=card)
-        self._btn_record.setToolTip("录制当前视频流")
-        self._btn_record.clicked.connect(self._on_record_click)
-        row_act.addWidget(self._btn_record)
-
-        v.addLayout(row_act)
+        self._players_area.heightChanged.connect(lambda _h: self._sync_splitter_top_floor(enforce_sizes=True))
+        self._players_layout = self._players_area.flow_layout
+        v.addWidget(self._players_area)
 
         # Row 4: Conditional Recording Progress Strip (only visible while recording or right after)
         self._rec_strip = QWidget(card)
+        self._rec_strip.setObjectName("RecStrip")
         self._rec_strip.setStyleSheet(
-            f"background-color: {BG_SUBTLE}; border-radius: {RADIUS_SM}px;"
+            f"QWidget#RecStrip {{ background-color: {BG_SUBTLE}; border-radius: {RADIUS_SM}px; }}"
         )
         rec_lay = QVBoxLayout(self._rec_strip)
         rec_lay.setContentsMargins(8, 6, 8, 6)
@@ -479,30 +542,310 @@ class MainWindow(FramelessWindow):
 
         return card
 
-    def _apply_workbench_layout(self, *, wide: bool) -> None:
-        self._is_wide_layout = wide
-        self._workbench_grid.removeWidget(self._hero_card)
-        self._workbench_grid.removeWidget(self._stream_list)
-        if wide:
-            self._workbench_grid.addWidget(self._hero_card, 0, 0, Qt.AlignTop)
-            self._workbench_grid.addWidget(self._stream_list, 0, 1)
-            self._workbench_grid.setColumnStretch(0, 10)
-            self._workbench_grid.setColumnStretch(1, 11)
-            self._workbench_grid.setRowStretch(0, 1)
-            self._workbench_grid.setRowStretch(1, 0)
+    # ── Independent Popup & Swappable Bottom Slot (Log / Queue) ─
+
+    @property
+    def _popup_panel_kind(self) -> str:
+        return "queue" if self._bottom_panel_kind == "log" else "log"
+
+    @property
+    def is_queue_window_visible(self) -> bool:
+        return bool(self._queue_window.isVisible() and not self._queue_window.isMinimized())
+
+    def _is_panel_visible(self, kind: str) -> bool:
+        if kind == self._bottom_panel_kind:
+            return self._bottom_visible
+        return self.is_queue_window_visible
+
+    def _mount_panels_to_slots(self) -> None:
+        """Mount LogPanel and StreamListPanel into bottom slot & independent popup slot."""
+        for lay in (self._bottom_slot_lay, self._popup_slot_lay):
+            while lay.count():
+                lay.takeAt(0)
+
+        bottom_w = self._log_panel if self._bottom_panel_kind == "log" else self._stream_list
+        popup_w = self._stream_list if self._bottom_panel_kind == "log" else self._log_panel
+
+        self._log_panel.set_embedded_mode(self._bottom_panel_kind == "log")
+        if self._bottom_panel_kind == "log":
+            self._bottom_slot_lay.setContentsMargins(0, 0, 0, 0)
+            self._queue_window.set_title("播放队列")
         else:
-            self._workbench_grid.addWidget(self._hero_card, 0, 0)
-            self._workbench_grid.addWidget(self._stream_list, 1, 0)
-            self._workbench_grid.setColumnStretch(0, 1)
-            self._workbench_grid.setColumnStretch(1, 0)
-            self._workbench_grid.setRowStretch(0, 0)
-            self._workbench_grid.setRowStretch(1, 1)
+            self._bottom_slot_lay.setContentsMargins(5, 4, 5, 5)
+            self._queue_window.set_title("日志")
+
+        bottom_w.setParent(self._bottom_slot)
+        self._bottom_slot_lay.addWidget(bottom_w, 1)
+        bottom_w.show()
+
+        popup_w.setParent(self._queue_window.host_widget)
+        self._popup_slot_lay.addWidget(popup_w, 1)
+        popup_w.show()
+
+        self._queue_window.sync_minimum_size()
+        self._sync_window_minimum_size()
+
+    def _sync_panel_buttons(self) -> None:
+        q_vis = self._is_panel_visible("queue")
+        l_vis = self._is_panel_visible("log")
+        self._log_visible = l_vis
+
+        q_loc = "底部" if self._bottom_panel_kind == "queue" else "独立窗口"
+        l_loc = "底部" if self._bottom_panel_kind == "log" else "独立窗口"
+        swap_hint = "右键：交换队列与日志位置" if (q_vis and l_vis) else "右键：切换显示位置（底部 ↔ 独立窗口）"
+
+        self._btn_queue_toggle.set_glyph("queue_off" if q_vis else "queue_on")
+        self._btn_queue_toggle.setToolTip(
+            f"左键：{'隐藏' if q_vis else '显示'}播放队列（当前：{q_loc}）\n{swap_hint}"
+        )
+
+        self._btn_log_toggle.set_glyph("log_off" if l_vis else "log_on")
+        self._btn_log_toggle.setToolTip(
+            f"左键：{'收起' if l_vis else '展开'}日志面板（当前：{l_loc}）\n{swap_hint}"
+        )
+
+    def _sync_queue_button_state(self) -> None:
+        self._sync_panel_buttons()
+
+    def _save_queue_window_state(self) -> None:
+        self._config["bottom_panel"] = self._bottom_panel_kind
+        self._config["queue_window_visible"] = self._saved_queue_visible
+        b = self._saved_queue_bounds
+        if not b.isEmpty():
+            self._config["queue_window_bounds"] = [b.x(), b.y(), b.width(), b.height()]
+        self._config["queue_dock_edge"] = self._queue_dock_edge.value
+        self._config["queue_dock_offset"] = int(self._queue_dock_offset)
+        _save_config(self._config)
+
+    def _resolve_queue_popup_bounds(self) -> QRect:
+        nb = self._queue_window.normal_bounds
+        if not nb.isEmpty():
+            want_size = nb.size()
+        elif not self._saved_queue_bounds.isEmpty():
+            want_size = self._saved_queue_bounds.size()
+        else:
+            want_size = QSize(QueueWindow.DEFAULT_WIDTH, QueueWindow.DEFAULT_HEIGHT)
+
+        main_rect = QRect(self.frameGeometry())
+        if self._queue_dock_edge != DockEdge.NONE and self.isVisible() and not self.isMinimized():
+            docked = compute_docked_bounds(main_rect, want_size, self._queue_dock_edge, self._queue_dock_offset)
+            if not docked.isEmpty():
+                return docked
+
+        saved = nb if not nb.isEmpty() else self._saved_queue_bounds
+        resolved = resolve_initial_bounds(saved if not saved.isEmpty() else None, main_rect)
+        if saved.isEmpty():
+            edge, offset = detect_dock(resolved, main_rect)
+            self._queue_dock_edge = edge
+            self._queue_dock_offset = offset
+        return resolved
+
+    def _show_queue_window(self, *, activate: bool) -> None:
+        if not self._queue_window.isVisible():
+            bounds = self._resolve_queue_popup_bounds()
+            self._queue_window.setGeometry(bounds)
+            self._queue_window.show()
+            if self._queue_dock_edge != DockEdge.NONE:
+                self._sync_docked_queue_window()
+            if not activate:
+                self._surface_docked_queue_window()
+        if activate:
+            self._queue_window.raise_()
+            self._queue_window.activateWindow()
+        self._sync_queue_button_state()
+
+    def _toggle_popup_slot(self) -> None:
+        if self._queue_window.isVisible():
+            self._saved_queue_visible = False
+            self._queue_window.hide()
+        else:
+            self._saved_queue_visible = True
+            self._show_queue_window(activate=True)
+        self._sync_panel_buttons()
+        self._save_queue_window_state()
+
+    def _toggle_panel_visibility(self, kind: str) -> None:
+        if kind == self._bottom_panel_kind:
+            if self._bottom_visible:
+                self._collapse_bottom_slot()
+            else:
+                self._expand_bottom_slot()
+        else:
+            self._toggle_popup_slot()
+
+    def _toggle_queue_window(self) -> None:
+        self._toggle_panel_visibility("queue")
+
+    def _on_panel_button_right_click(self, _clicked_kind: str) -> None:
+        log_vis = self._is_panel_visible("log")
+        queue_vis = self._is_panel_visible("queue")
+
+        if log_vis and queue_vis:
+            self._bottom_panel_kind = self._popup_panel_kind
+            self._mount_panels_to_slots()
+            self._sync_panel_buttons()
+            self._save_queue_window_state()
+            self._toast.show_message("已交换队列与日志的显示位置")
+            return
+
+        if not log_vis and not queue_vis:
+            self._bottom_panel_kind = self._popup_panel_kind
+            self._mount_panels_to_slots()
+            self._sync_panel_buttons()
+            self._save_queue_window_state()
+            self._toast.show_message("已交换队列与日志的默认显示位置")
+            return
+
+        # Exactly one panel is visible -> move that visible panel to the other slot
+        active_kind = "log" if log_vis else "queue"
+        label = "日志" if active_kind == "log" else "播放队列"
+        if active_kind == self._bottom_panel_kind:
+            self._collapse_bottom_slot()
+            self._bottom_panel_kind = self._popup_panel_kind
+            self._mount_panels_to_slots()
+            self._saved_queue_visible = True
+            self._show_queue_window(activate=True)
+            self._sync_panel_buttons()
+            self._save_queue_window_state()
+            self._toast.show_message(f"已将{label}移至独立窗口")
+        else:
+            self._saved_queue_visible = False
+            self._queue_window.hide()
+            self._bottom_panel_kind = active_kind
+            self._mount_panels_to_slots()
+            self._expand_bottom_slot()
+            self._sync_panel_buttons()
+            self._save_queue_window_state()
+            self._toast.show_message(f"已将{label}移至主窗口底部")
+
+    def _on_queue_window_user_hidden(self) -> None:
+        self._saved_queue_visible = False
+        self._sync_queue_button_state()
+        self._save_queue_window_state()
+
+    def _on_queue_window_bounds_committed(self, rect: QRect) -> None:
+        self._saved_queue_bounds = QRect(rect)
+        if self.isVisible() and not self.isMinimized():
+            m_phys = _win32_get_window_rect(int(self.winId())) if sys.platform == "win32" else None
+            q_phys = (
+                _win32_get_window_rect(int(self._queue_window.winId()))
+                if sys.platform == "win32" and self._queue_window.isVisible()
+                else None
+            )
+            if m_phys is not None and q_phys is not None:
+                dpr = max(1.0, float(self.devicePixelRatioF()))
+                tol_phys = max(2, round(2 * dpr))
+                edge, offset_phys = detect_dock(q_phys, m_phys, tol=tol_phys)
+                self._queue_dock_edge = edge
+                if edge != DockEdge.NONE:
+                    self._queue_dock_offset_phys = offset_phys
+                    self._queue_dock_offset = round(offset_phys / dpr)
+                    target_phys = compute_docked_bounds(m_phys, q_phys.size(), edge, offset_phys)
+                    if not target_phys.isEmpty() and q_phys != target_phys:
+                        self._queue_window.move_physical_without_activate(target_phys)
+                        self._saved_queue_bounds = QRect(self._queue_window.frameGeometry())
+                else:
+                    self._queue_dock_offset_phys = None
+                    self._queue_dock_offset = 0
+            else:
+                edge, offset = detect_dock(rect, QRect(self.frameGeometry()))
+                self._queue_dock_edge = edge
+                self._queue_dock_offset = offset
+                self._queue_dock_offset_phys = None
+        else:
+            self._queue_dock_edge = DockEdge.NONE
+            self._queue_dock_offset = 0
+            self._queue_dock_offset_phys = None
+        self._save_queue_window_state()
+
+    def _sync_docked_queue_window(self) -> None:
+        if not self._queue_window.isVisible():
+            return
+        if self._queue_dock_edge == DockEdge.NONE:
+            return
+        if not self.isVisible() or self.isMinimized() or self.isMaximized():
+            return
+        m_phys = _win32_get_window_rect(int(self.winId())) if sys.platform == "win32" else None
+        q_phys = _win32_get_window_rect(int(self._queue_window.winId())) if sys.platform == "win32" else None
+        if m_phys is not None and q_phys is not None:
+            dpr = max(1.0, float(self.devicePixelRatioF()))
+            offset_phys = (
+                self._queue_dock_offset_phys
+                if self._queue_dock_offset_phys is not None
+                else round(self._queue_dock_offset * dpr)
+            )
+            target_phys = compute_docked_bounds(m_phys, q_phys.size(), self._queue_dock_edge, offset_phys)
+            if not target_phys.isEmpty() and q_phys != target_phys:
+                self._queue_window.move_physical_without_activate(target_phys)
+            return
+        target = compute_docked_bounds(
+            QRect(self.frameGeometry()),
+            self._queue_window.size(),
+            self._queue_dock_edge,
+            self._queue_dock_offset,
+        )
+        if not target.isEmpty() and self._queue_window.frameGeometry() != target:
+            self._queue_window.move_without_activate(target)
+
+    def _surface_docked_queue_window(self) -> None:
+        if not self._queue_window.isVisible() or self._queue_dock_edge == DockEdge.NONE:
+            return
+        if not self.isVisible() or self.isMinimized():
+            return
+        try:
+            self.rounded_shell.sync_z_order(self)
+            self._queue_window.place_directly_behind(self.rounded_shell.bottom_hwnd(self))
+        except Exception:
+            pass
+
+    def _surface_main_behind_docked_queue_window(self) -> None:
+        if not self.isVisible() or self.isMinimized():
+            return
+        if not self._queue_window.isVisible() or self._queue_dock_edge == DockEdge.NONE:
+            return
+        if sys.platform != "win32":
+            return
+        try:
+            self._queue_window.rounded_shell.sync_z_order(self._queue_window)
+            anchor = self._queue_window.rounded_shell.bottom_hwnd(self._queue_window)
+            hwnd = int(self.winId())
+            if anchor and hwnd:
+                _win32_set_window_pos(hwnd, anchor, 0, 0, 0, 0, 0x0010 | 0x0002 | 0x0001)
+                self.rounded_shell.sync_z_order(self)
+        except Exception:
+            pass
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if not self._first_show_done:
+            self._first_show_done = True
+            if self._saved_queue_visible and not self.isMinimized():
+                self._show_queue_window(activate=False)
+            self._sync_queue_button_state()
+        self._sync_splitter_top_floor(enforce_sizes=True)
+
+    def moveEvent(self, event) -> None:
+        super().moveEvent(event)
+        self._sync_docked_queue_window()
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
-        want_wide = self.width() >= _WIDE_THRESHOLD
-        if want_wide != self._is_wide_layout:
-            self._apply_workbench_layout(wide=want_wide)
+        self._sync_splitter_top_floor(enforce_sizes=True)
+        self._sync_docked_queue_window()
+
+    def changeEvent(self, event: QEvent) -> None:
+        super().changeEvent(event)
+        et = event.type()
+        if et == QEvent.ActivationChange and self.isActiveWindow():
+            self._surface_docked_queue_window()
+        elif et == QEvent.WindowStateChange:
+            if self.isMinimized():
+                self._queue_restore_on_minimize = self._queue_window.isVisible()
+                if self._queue_window.isVisible():
+                    self._queue_window.hide()
+            elif self._queue_restore_on_minimize:
+                self._queue_restore_on_minimize = False
+                self._show_queue_window(activate=False)
 
     # ── System Tray & Single Instance ────────────────────────
 
@@ -530,6 +873,9 @@ class MainWindow(FramelessWindow):
             self._bring_to_front()
 
     def _hide_to_tray(self) -> None:
+        self._queue_restore_on_tray = self._queue_window.isVisible()
+        if self._queue_window.isVisible():
+            self._queue_window.hide()
         self.hide()
         self._tray.showMessage("投屏捕获", "已最小化到系统托盘，点击图标可随时恢复", app_icon(), 1800)
 
@@ -540,6 +886,9 @@ class MainWindow(FramelessWindow):
             self.showNormal()
         self.raise_()
         self.activateWindow()
+        if self._queue_restore_on_tray:
+            self._queue_restore_on_tray = False
+            self._show_queue_window(activate=False)
 
     def _force_quit(self) -> None:
         self._quitting = True
@@ -561,33 +910,156 @@ class MainWindow(FramelessWindow):
         self._log_handler.bridge.recordEmitted.connect(self._log_panel.append_current)
         logging.getLogger().addHandler(self._log_handler)
 
-    def _toggle_log_panel(self) -> None:
-        if self._log_visible:
-            sizes = self._splitter.sizes()
-            if len(sizes) == 2 and sizes[1] >= 60:
-                self._saved_log_height = sizes[1]
-            self._log_panel.hide()
-            self._log_visible = False
-            self._btn_log_toggle.set_glyph("log_on")
-            self._btn_log_toggle.setToolTip("展开底部日志面板")
+    def _top_pane_required_height(self) -> int:
+        """Compute exact height needed by top_pane at the live window width so no component is squeezed."""
+        bw = 0 if self.isMaximized() else 2
+        pane_w = max(120, self.width() - bw) if self.width() > 20 else max(120, self._top_pane.width())
+        inner_w = max(80, pane_w - 36)
+        if self._meta_row_widget.isVisible() and self._lbl_stream_info.isVisible() and self._lbl_stream_info.text():
+            h_lbl = max(24, self._lbl_stream_info.heightForWidth(inner_w))
+            if self._lbl_stream_info.minimumHeight() != h_lbl or self._lbl_stream_info.maximumHeight() != h_lbl:
+                self._lbl_stream_info.setFixedHeight(h_lbl)
+                self._lbl_stream_info.updateGeometry()
+            if self._meta_row_widget.minimumHeight() != h_lbl or self._meta_row_widget.maximumHeight() != h_lbl:
+                self._meta_row_widget.setFixedHeight(h_lbl)
+                self._meta_row_widget.updateGeometry()
         else:
-            self._log_panel.show()
-            self._log_visible = True
-            total = max(300, self._splitter.height())
-            h = min(self._saved_log_height, total // 2)
-            self._splitter.setSizes([total - h, h])
-            self._btn_log_toggle.set_glyph("log_off")
-            self._btn_log_toggle.setToolTip("收起底部日志面板")
+            if self._lbl_stream_info.minimumHeight() != 0 or self._lbl_stream_info.maximumHeight() < 16777215:
+                self._lbl_stream_info.setMinimumHeight(0)
+                self._lbl_stream_info.setMaximumHeight(16777215)
+                self._lbl_stream_info.updateGeometry()
+            if self._meta_row_widget.minimumHeight() != 0 or self._meta_row_widget.maximumHeight() < 16777215:
+                self._meta_row_widget.setMinimumHeight(0)
+                self._meta_row_widget.setMaximumHeight(16777215)
+                self._meta_row_widget.updateGeometry()
+
+        self._players_area.sync_height(avail_w=inner_w, emit_signal=False)
+        self._hero_card.layout().activate()
+        self._hero_card.updateGeometry()
+        lay = self._top_pane.layout()
+        if lay is None:
+            return 0
+        lay.activate()
+        req = lay.heightForWidth(pane_w) if lay.hasHeightForWidth() else -1
+        if req <= 0:
+            req = lay.sizeHint().height()
+        return max(0, req)
+
+    def dynamic_minimum_size(self) -> QSize:
+        """Return exact minimum window size that keeps all visible components uncrushed."""
+        bw = 0 if self.isMaximized() else 2
+        title_h = self.title_bar.height() if self.title_bar.height() > 0 else self.title_bar.sizeHint().height()
+        top_m = self._top_pane.layout().contentsMargins() if self._top_pane.layout() is not None else None
+        top_h_pad = (top_m.left() + top_m.right()) if top_m is not None else 10
+
+        w_title = self.title_bar.minimumSizeHint().width() + bw
+        w_recv = self._receiver_card.minimumSizeHint().width() + top_h_pad + bw
+        w_hero = self._hero_card.minimumSizeHint().width() + top_h_pad + bw
+        min_w = max(240, w_title, w_recv, w_hero)
+
+        top_req = self._top_pane_required_height()
+        if self._bottom_visible:
+            bm = self._bottom_slot_lay.contentsMargins()
+            bottom_child = self._log_panel if self._bottom_panel_kind == "log" else self._stream_list
+            b_min = bottom_child.content_minimum_size()
+            min_w = max(min_w, b_min.width() + bm.left() + bm.right() + bw)
+            min_h = bw + title_h + top_req + self._splitter.handleWidth() + b_min.height() + bm.top() + bm.bottom()
+        else:
+            min_h = bw + title_h + top_req
+        return QSize(min_w, max(160, min_h))
+
+    def _sync_window_minimum_size(self) -> QSize:
+        if getattr(self, "_syncing_min_size", False):
+            return self.minimumSize()
+        self._syncing_min_size = True
+        try:
+            ms = self.dynamic_minimum_size()
+            if self.minimumSize() != ms:
+                self.setMinimumSize(ms)
+            return ms
+        finally:
+            self._syncing_min_size = False
+
+    def _sync_splitter_top_floor(self, *, enforce_sizes: bool = True) -> int:
+        """Adaptively clamp the splitter upper bound and window minimum size so no component is squeezed."""
+        req = self._top_pane_required_height()
+        if not self._bottom_visible:
+            self._top_pane.setMinimumHeight(0)
+            self._sync_window_minimum_size()
+            return req
+        handle_h = self._splitter.handleWidth()
+        avail = max(0, self._splitter.height() - handle_h)
+        floor = min(req, avail) if avail > 0 else 0
+        self._top_pane.setMinimumHeight(floor)
+        if enforce_sizes and avail > 0:
+            sizes = self._splitter.sizes()
+            if len(sizes) == 2 and sizes[0] < floor:
+                self._splitter.setSizes([floor, max(0, avail - floor)])
+        self._sync_window_minimum_size()
+        return req
+
+    def _collapse_bottom_slot(self, *, record_height: bool = True) -> None:
+        if not self._bottom_visible:
+            return
+        sizes = self._splitter.sizes()
+        bottom_h = sizes[1] if len(sizes) == 2 else 0
+        if record_height and bottom_h >= 40:
+            self._saved_bottom_height = bottom_h
+            self._saved_log_height = bottom_h
+        handle_h = self._splitter.handleWidth()
+        cut_h = (bottom_h + handle_h) if bottom_h > 0 else 0
+        self._bottom_slot.hide()
+        self._bottom_visible = False
+        self._top_pane.setMinimumHeight(0)
+        ms = self._sync_window_minimum_size()
+        if not self.isMaximized() and cut_h > 0:
+            self.resize(self.width(), max(ms.height(), self.height() - cut_h))
+        self._sync_panel_buttons()
+
+    def _expand_bottom_slot(self) -> None:
+        if self._bottom_visible:
+            return
+        want_h = max(80, self._saved_bottom_height)
+        handle_h = self._splitter.handleWidth()
+        top_h = self._splitter.height()
+        if not self.isMaximized() and self.isVisible():
+            target_h = self.height() + want_h + handle_h
+            screen = self.screen() or QApplication.primaryScreen()
+            if screen is not None:
+                avail = screen.availableGeometry()
+                max_h = avail.bottom() - self.y() + 1
+                if max_h > self.height():
+                    target_h = min(target_h, max_h)
+            self.resize(self.width(), max(self.height(), target_h))
+        self._bottom_slot.show()
+        self._bottom_visible = True
+        self._sync_window_minimum_size()
+        total = max(1, self._splitter.height() - handle_h)
+        req_top = self._top_pane_required_height()
+        min_top = min(req_top, total)
+        if not self.isMaximized() and top_h >= 120 and total > top_h + 40:
+            actual_top = max(min_top, top_h)
+            actual_bottom = max(0, total - actual_top)
+        else:
+            actual_bottom = min(want_h, max(0, total - min_top))
+            actual_top = max(min_top, total - actual_bottom)
+        self._top_pane.setMinimumHeight(min_top)
+        self._splitter.setSizes([actual_top, actual_bottom])
+        self._sync_panel_buttons()
+
+    def _toggle_log_panel(self) -> None:
+        self._toggle_panel_visibility("log")
 
     def _on_splitter_moved(self, _pos: int, _index: int) -> None:
         sizes = self._splitter.sizes()
         if len(sizes) == 2:
-            if sizes[1] <= 8 and self._log_visible:
-                self._log_panel.hide()
-                self._log_visible = False
-                self._btn_log_toggle.set_glyph("log_on")
-                self._btn_log_toggle.setToolTip("展开底部日志面板")
-            elif sizes[1] >= 60:
+            if sizes[1] <= 8 and self._bottom_visible:
+                self._collapse_bottom_slot(record_height=False)
+                return
+            self._sync_splitter_top_floor(enforce_sizes=True)
+            sizes = self._splitter.sizes()
+            if len(sizes) == 2 and sizes[1] >= 40:
+                self._saved_bottom_height = sizes[1]
                 self._saved_log_height = sizes[1]
 
     def _on_clear_log_requested(self, tab: str) -> None:
@@ -618,6 +1090,9 @@ class MainWindow(FramelessWindow):
     def _open_adapter_menu(self) -> None:
         if self._running:
             return
+        if self._last_adapter_menu_close_ms and (time.monotonic() * 1000.0 - self._last_adapter_menu_close_ms < 350.0):
+            self._last_adapter_menu_close_ms = 0.0
+            return
         menu = QMenu(self)
         act_ref = menu.addAction("↻ 刷新网卡列表")
         act_ref.triggered.connect(self._on_refresh_adapters_click)
@@ -628,6 +1103,14 @@ class MainWindow(FramelessWindow):
             act.setCheckable(True)
             act.setChecked(ip == self._bind_ip)
             act.triggered.connect(lambda _=False, target_ip=ip: self._select_adapter(target_ip))
+
+        def _on_menu_hide() -> None:
+            if self._btn_adapter.rect().contains(self._btn_adapter.mapFromGlobal(QCursor.pos())):
+                self._last_adapter_menu_close_ms = time.monotonic() * 1000.0
+            else:
+                self._last_adapter_menu_close_ms = 0.0
+
+        menu.aboutToHide.connect(_on_menu_hide)
         menu.exec(self._btn_adapter.mapToGlobal(QPoint(0, self._btn_adapter.height() + 2)))
 
     def _on_refresh_adapters_click(self) -> None:
@@ -692,12 +1175,34 @@ class MainWindow(FramelessWindow):
         _save_config(self._config)
         self._sync_receiver_header()
 
-    def _on_continuous_toggled(self) -> None:
-        val = self._continuous_chip.isChecked()
-        self._config["continuous"] = val
+    def _toggle_continuous_mode(self) -> None:
+        self._set_continuous(not self._continuous_event.is_set(), show_toast=True)
+
+    def _set_continuous(self, val: bool, *, show_toast: bool = False) -> None:
+        if val:
+            self._continuous_event.set()
+        else:
+            self._continuous_event.clear()
+        self._config["continuous"] = bool(val)
         _save_config(self._config)
+        self._start_btn.set_continuous(bool(val))
+        self._sync_start_btn_tooltip()
+        mode_name = "持续捕获" if val else "单次捕获"
         if self._running:
-            self._toast.show_message("已保存，下次启动监听时生效")
+            mode_txt = "持续监听中" if val else "等待投屏"
+            bind_ip = self._active_bind_ip or self._bind_ip
+            suffix = f" ({bind_ip})" if bind_ip else ""
+            self._tray.setToolTip(f"投屏捕获 · {mode_txt}{suffix}")
+            self._toast.show_message(f"已切换为{mode_name}模式（立即生效）")
+        elif show_toast:
+            self._toast.show_message(f"已切换为{mode_name}模式")
+
+    def _sync_start_btn_tooltip(self) -> None:
+        cont = self._continuous_event.is_set()
+        mode_desc = "持续捕获" if cont else "单次捕获"
+        next_desc = "单次捕获" if cont else "持续捕获"
+        action = "停止投屏监听" if self._running else "开始投屏监听"
+        self._start_btn.setToolTip(f"{action}（当前：{mode_desc}）\n右键切换为{next_desc}")
 
     def _persist_protocols(self) -> None:
         self._config["protocols"] = {
@@ -708,7 +1213,13 @@ class MainWindow(FramelessWindow):
 
     def _sync_receiver_header(self) -> None:
         self._btn_dev_name.setText(self._device_name)
-        self._btn_adapter.setText(f"{self._bind_ip} ▾" if self._bind_ip else "自动检测 ▾")
+        if self._bind_ip:
+            adapter_text = f"{self._bind_ip} ▾"
+        elif self._running and self._active_bind_ip:
+            adapter_text = f"{self._active_bind_ip} ▾"
+        else:
+            adapter_text = "自动检测 ▾"
+        self._btn_adapter.setText(adapter_text)
         self._btn_adapter.setEnabled(not self._running)
         self._btn_dev_name.setEnabled(not self._running)
 
@@ -735,30 +1246,18 @@ class MainWindow(FramelessWindow):
 
         state = {
             "running": self._running,
-            "device_name": self._device_name,
             "airplay_enabled": self._proto_enabled.get("airplay", True),
-            "player_names": list(self._config.get("players", {}).keys()),
-            "auto_play_player": self._config.get("auto_play_player", ""),
             "manual_kill_prev": self._config.get("manual_kill_prev", False),
             "force_direct": self._config.get("force_direct", False),
-            "auto_dedupe": self._config.get("auto_dedupe", False),
-            "mpv_ipc_mode": _get_ipc_mode(self._config),
-            "manual_click_debounce": float(self._config.get("manual_click_debounce", 2.0)),
-            "save_dir": self._config.get("save_dir", ""),
+            "save_dir": self._effective_save_dir(),
             "audio_record": bool(self._config.get("audio_record", False)),
             "audio_output": self._config.get("audio_output", ""),
             "verbose": bool(self._config.get("verbose", False)),
             "minimize_to_tray": bool(self._config.get("minimize_to_tray", False)),
         }
         callbacks = {
-            "edit_device_name": self._edit_device_name,
-            "edit_ports": self._edit_ports_dialog,
-            "set_auto_play_player": self._set_auto_play_player,
             "toggle_manual_kill": lambda v: self._set_cfg("manual_kill_prev", bool(v)),
             "toggle_force_direct": lambda v: self._set_cfg("force_direct", bool(v)),
-            "toggle_auto_dedupe": lambda v: self._set_cfg("auto_dedupe", bool(v)),
-            "set_ipc_mode": self._set_ipc_mode,
-            "edit_debounce": self._edit_debounce,
             "browse_save_dir": self._browse_save_dir,
             "toggle_audio_record": self._toggle_audio_record,
             "browse_audio_dir": self._browse_audio_dir,
@@ -781,11 +1280,24 @@ class MainWindow(FramelessWindow):
         self._config[key] = value
         _save_config(self._config)
 
+    def _effective_auto_play_player(self) -> str:
+        target = str(self._config.get("auto_play_player", "") or "").strip()
+        if target and target in self._config.get("players", {}):
+            return target
+        return ""
+
     def _set_auto_play_player(self, name: str) -> None:
-        self._config["auto_play_player"] = name
+        target = str(name or "").strip()
+        if target and target not in self._config.get("players", {}):
+            return
+        self._config["auto_play_player"] = target
+        self._config["auto_play"] = bool(target)
         _save_config(self._config)
         self._refresh_player_buttons()
-        self._toast.show_message(f"自动播放目标已设为 {name}")
+        if target:
+            self._toast.show_message(f"已将「{target}」设为自动播放目标")
+        else:
+            self._toast.show_message("已取消自动播放")
 
     def _set_ipc_mode(self, mode: str) -> None:
         self._config["mpv_ipc_mode"] = mode
@@ -798,21 +1310,17 @@ class MainWindow(FramelessWindow):
         nxt = IPC_MODE_REPLACE if cur == IPC_MODE_QUEUE else IPC_MODE_QUEUE
         self._set_ipc_mode(nxt)
 
-    def _edit_debounce(self) -> None:
-        cur = float(self._config.get("manual_click_debounce", 2.0))
-        val = ask_text(self, "手动播放防抖", "连续点击播放器按钮的最小间隔秒数（0.5–10.0）：", f"{cur:.1f}")
-        if val is None:
-            return
-        try:
-            sec = max(0.5, min(10.0, float(val)))
-        except ValueError:
-            show_notice(self, "提示", "请输入有效数字")
-            return
-        self._set_cfg("manual_click_debounce", sec)
-        self._toast.show_message(f"防抖间隔已设为 {sec:.1f} 秒")
+    def _toggle_auto_dedupe(self) -> None:
+        nxt = not bool(self._config.get("auto_dedupe", False))
+        self._set_cfg("auto_dedupe", nxt)
+        self._refresh_stream_list()
+        self._toast.show_message("已开启队列自动去重" if nxt else "已关闭队列自动去重")
+
+    def _effective_save_dir(self) -> str:
+        return (self._config.get("save_dir") or "").strip() or str(Path.home() / "Videos")
 
     def _browse_save_dir(self) -> None:
-        p = QFileDialog.getExistingDirectory(self, "选择默认录制保存目录", self._config.get("save_dir", ""))
+        p = QFileDialog.getExistingDirectory(self, "选择默认录制保存目录", self._effective_save_dir())
         if p:
             self._set_cfg("save_dir", p)
             self._toast.show_message("默认录制目录已更新")
@@ -875,16 +1383,15 @@ class MainWindow(FramelessWindow):
 
         self._stop_event.clear()
         self._start_error = ""
+        self._active_bind_ip = ""
         self._capture_count = 0
         self._running = True
         self._start_btn.set_mode("working")
-        self._status_note.set_status("正在启动接收器…", WARNING)
         self._tray.setToolTip("投屏捕获 · 正在启动…")
         self._tray_act_toggle.setText("停止监听")
         self._sync_receiver_header()
 
         ports = dict(self._proto_ports)
-        continuous = self._continuous_chip.isChecked()
         device_name = self._device_name
         explicit_bind_ip = self._bind_ip or None
         dlna_port = ports.get("dlna", _DEFAULT_PORTS["dlna"])
@@ -893,38 +1400,22 @@ class MainWindow(FramelessWindow):
 
         def worker() -> None:
             try:
-                if continuous:
-                    def on_url(url: str) -> None:
-                        self._bridge.urlCaptured.emit(url)
+                def on_url(url: str) -> None:
+                    self._bridge.urlCaptured.emit(url)
 
-                    self._bridge.captureReady.emit(bind_ip)
-                    capture(
-                        name=device_name,
-                        port=dlna_port,
-                        airplay_port=airplay_port,
-                        cast_port=cast_port,
-                        protocols=protos,
-                        bind_ip=explicit_bind_ip,
-                        stop_event=self._stop_event,
-                        on_url=on_url,
-                        audio_output=audio_output,
-                        continuous=True,
-                    )
-                else:
-                    self._bridge.captureReady.emit(bind_ip)
-                    url = capture(
-                        name=device_name,
-                        port=dlna_port,
-                        airplay_port=airplay_port,
-                        cast_port=cast_port,
-                        protocols=protos,
-                        bind_ip=explicit_bind_ip,
-                        stop_event=self._stop_event,
-                        audio_output=audio_output,
-                        continuous=False,
-                    )
-                    if url:
-                        self._bridge.urlCaptured.emit(url)
+                self._bridge.captureReady.emit(bind_ip)
+                capture(
+                    name=device_name,
+                    port=dlna_port,
+                    airplay_port=airplay_port,
+                    cast_port=cast_port,
+                    protocols=protos,
+                    bind_ip=explicit_bind_ip,
+                    stop_event=self._stop_event,
+                    on_url=on_url,
+                    audio_output=audio_output,
+                    continuous=self._continuous_event.is_set,
+                )
             except Exception as exc:
                 log.error("捕获服务启动/运行异常: %s", exc)
                 self._bridge.captureFailed.emit(str(exc))
@@ -937,38 +1428,38 @@ class MainWindow(FramelessWindow):
     def _stop_capture(self) -> None:
         self._stop_event.set()
         self._start_btn.set_mode("working")
-        self._status_note.set_status("正在停止…", WARNING)
 
     def _on_capture_ready(self, bind_ip: str) -> None:
         if not self._running:
             return
+        self._active_bind_ip = bind_ip
         self._start_btn.set_mode("running")
-        mode_txt = "持续监听中" if self._continuous_chip.isChecked() else "等待投屏"
-        self._status_note.set_status(f"{mode_txt} · {bind_ip}", ACCENT)
+        self._sync_start_btn_tooltip()
+        mode_txt = "持续监听中" if self._continuous_event.is_set() else "等待投屏"
         self._tray.setToolTip(f"投屏捕获 · {mode_txt} ({bind_ip})")
+        self._sync_receiver_header()
 
     def _on_capture_failed(self, err: str) -> None:
         self._start_error = err
 
     def _on_capture_stopped(self) -> None:
         self._running = False
+        self._active_bind_ip = ""
         self._start_btn.set_mode("idle")
+        self._sync_start_btn_tooltip()
         self._tray_act_toggle.setText("开始监听")
         if self._start_error:
-            self._status_note.set_status(f"启动失败：{self._start_error}", ERROR)
             self._tray.setToolTip("投屏捕获 · 启动失败")
+            self._toast.show_message(f"启动失败：{self._start_error}")
         else:
-            self._status_note.set_status("已停止", TEXT_SECONDARY)
             self._tray.setToolTip("投屏捕获 · 未监听")
         self._sync_receiver_header()
 
     def _on_url_captured(self, url: str) -> None:
         self._capture_count += 1
-        if self._running and self._continuous_chip.isChecked():
-            self._status_note.set_status(f"持续监听中 · 已捕获 {self._capture_count} 条", ACCENT)
         self._load_url_to_ui(url, record_history=True)
         self._toast.show_message("捕获到新的视频流")
-        if self._config.get("auto_play", False):
+        if self._effective_auto_play_player():
             self._try_auto_play(url)
 
     # ── Hero Stream Workbench & Probing ──────────────────────
@@ -979,7 +1470,7 @@ class MainWindow(FramelessWindow):
         self._selected_uid = selected_uid
         self._stream_duration = None
         self._url_edit.setText(url)
-        self._url_edit.setToolTip(url)
+        self._url_edit.setToolTip(wrap_url_lines(url))
 
         if record_history:
             info = self._stream_info_cache.get(url, {})
@@ -998,8 +1489,10 @@ class MainWindow(FramelessWindow):
 
     def _sync_hero_state(self) -> None:
         has_url = bool(self._current_url)
+        can_record = has_url and not self._recording
         self._btn_copy.setEnabled(has_url)
-        self._btn_record.setEnabled(has_url and not self._recording)
+        self._btn_record.setEnabled(can_record)
+        self._lbl_stream_info.set_record_enabled(can_record)
         self._meta_row_widget.setVisible(has_url)
 
         if has_url:
@@ -1010,13 +1503,17 @@ class MainWindow(FramelessWindow):
             else:
                 self._lbl_stream_info.setText("探测流信息…")
                 self._lbl_stream_info.setVisible(True)
-
-            self._btn_remark.setText(f"🏷 {self._current_remark}" if self._current_remark else "+ 备注")
+        self._sync_splitter_top_floor(enforce_sizes=True)
 
         can_play = has_url or bool(self._playlist_urls)
         for i in range(self._players_layout.count()):
             w = self._players_layout.itemAt(i).widget()
-            if w is not None:
+            if w is None:
+                continue
+            if isinstance(w, PlayerIconButton):
+                w.setEnabled(True)
+                w.set_playable(can_play)
+            else:
                 w.setEnabled(True if w.property("always_enabled") else can_play)
 
     @property
@@ -1090,27 +1587,9 @@ class MainWindow(FramelessWindow):
             else:
                 self._stream_duration = None
                 self._lbl_stream_info.setText("实时流 / 未知格式")
+            self._sync_splitter_top_floor(enforce_sizes=True)
 
-    # ── Inline Remark Editing ────────────────────────────────
-
-    def _begin_inline_remark_edit(self) -> None:
-        if not self._current_url:
-            return
-        self._btn_remark.setVisible(False)
-        self._remark_edit.setText(self._current_remark)
-        self._remark_edit.setVisible(True)
-        self._remark_edit.selectAll()
-        self._remark_edit.setFocus()
-
-    def _commit_inline_remark(self) -> None:
-        if not self._remark_edit.isVisible():
-            return
-        new_remark = self._remark_edit.text().strip()
-        self._remark_edit.setVisible(False)
-        self._btn_remark.setVisible(True)
-        if new_remark != self._current_remark:
-            self._update_remark_everywhere(self._current_url, new_remark)
-            self._toast.show_message("备注已保存")
+    # ── Remark Persistence ───────────────────────────────────
 
     def _update_remark_everywhere(self, url: str, remark: str, record_id: int | None = None) -> None:
         if url == self._current_url:
@@ -1139,6 +1618,7 @@ class MainWindow(FramelessWindow):
             selected_uid=self._selected_uid,
             player_names=list(self._config.get("players", {}).keys()),
             ipc_mode=_get_ipc_mode(self._config),
+            auto_dedupe=bool(self._config.get("auto_dedupe", False)),
         )
 
     def _on_list_item_selected(self, item: dict, is_history: bool) -> None:
@@ -1182,6 +1662,19 @@ class MainWindow(FramelessWindow):
         self._toast.show_message("已加入本次队列")
 
     def _on_list_item_delete(self, item: dict, is_history: bool) -> None:
+        label = (item.get("remark") or "").strip() or (item.get("url") or "").strip()
+        if "://" in label:
+            label = wrap_url_lines(label, width=48, max_lines=3)
+        elif len(label) > 64:
+            label = label[:42] + "…" + label[-18:]
+        title = "删除历史记录" if is_history else "删除队列项"
+        msg = (
+            f"确定要删除这条捕获历史吗？\n{label}"
+            if is_history
+            else f"确定要从本次队列中移除这条链接吗？\n{label}"
+        )
+        if not ask_yes_no(self, title, msg, danger=True):
+            return
         if is_history:
             rec_id = item.get("id")
             with _HISTORY_LOCK:
@@ -1233,6 +1726,13 @@ class MainWindow(FramelessWindow):
         else:
             if not self._playlist_urls:
                 return
+            if not ask_yes_no(
+                self,
+                "清空队列",
+                f"确定要清空本次队列中的全部 {len(self._playlist_urls)} 条链接吗？",
+                danger=True,
+            ):
+                return
             self._stop_player()
             self._playlist_urls.clear()
             self._refresh_stream_list()
@@ -1241,7 +1741,19 @@ class MainWindow(FramelessWindow):
 
     # ── Players & mpv IPC ────────────────────────────────────
 
+    def _resolve_player_icon(self, player_entry) -> QIcon:
+        raw_path = _get_player_path(player_entry).strip()
+        icon_path = _get_player_icon(player_entry).strip()
+        key = (raw_path, icon_path)
+        if key in self._player_icon_cache:
+            return self._player_icon_cache[key]
+        icon = resolve_player_icon(raw_path, icon_path, size=32)
+        self._player_icon_cache[key] = icon
+        return icon
+
     def _refresh_player_buttons(self) -> None:
+        self._drag_player_btn = None
+        self._drag_initial_order = []
         while self._players_layout.count():
             child = self._players_layout.takeAt(0)
             w = child.widget()
@@ -1249,44 +1761,208 @@ class MainWindow(FramelessWindow):
                 w.deleteLater()
 
         players = self._config.get("players", {})
-        auto_target = self._config.get("auto_play_player", "")
-        auto_on = bool(self._config.get("auto_play", False))
+        auto_target = self._effective_auto_play_player()
 
-        for name in players:
-            dot = ACCENT if (auto_on and name == auto_target) else None
-            btn = RoundButton(name, variant="outline", height=26, dot_color=dot, parent=self._hero_card)
-            btn.setToolTip(f"使用 {name} 播放当前流")
+        container = self._players_area.content_widget
+        for name, entry in players.items():
+            is_auto = name == auto_target
+            btn = PlayerIconButton(
+                self._resolve_player_icon(entry),
+                size=34,
+                active=is_auto,
+                player_name=name,
+                parent=container,
+            )
+            tip = (
+                f"{name}（自动播放已开启）\n左键播放 · 长按拖动排序 · 右键取消自动播放/编辑/删除"
+                if is_auto
+                else f"{name}\n左键播放 · 长按拖动排序 · 右键设为自动播放/编辑/删除"
+            )
+            btn.setToolTip(tip)
             btn.clicked.connect(lambda _=False, n=name: self._on_player_btn_click(n))
+            btn.rightClicked.connect(lambda pos, n=name: self._show_player_context_menu(n, pos))
+            btn.dragStarted.connect(self._on_player_drag_started)
+            btn.dragMoved.connect(self._on_player_drag_moved)
+            btn.dragFinished.connect(self._on_player_drag_finished)
             self._players_layout.addWidget(btn)
+            btn.show()
 
-        if not players:
-            btn_add = RoundButton("+ 添加播放器", variant="subtle", height=26, parent=self._hero_card)
+        if players:
+            btn_add_icon = AddPlayerButton(size=34, parent=container)
+            btn_add_icon.setToolTip("添加播放器")
+            btn_add_icon.setProperty("always_enabled", True)
+            btn_add_icon.clicked.connect(self._add_player_inline)
+            self._players_layout.addWidget(btn_add_icon)
+            btn_add_icon.show()
+        else:
+            btn_add = RoundButton("+ 添加播放器", variant="subtle", height=26, parent=container)
+            btn_add.setIcon(make_vector_icon("player", size=14, color=TEXT_BUTTON))
+            btn_add.setIconSize(QSize(14, 14))
             btn_add.setProperty("always_enabled", True)
-            btn_add.clicked.connect(self._open_player_dialog)
+            btn_add.clicked.connect(self._add_player_inline)
             self._players_layout.addWidget(btn_add)
+            btn_add.show()
 
+        self._players_area.sync_height()
+        QTimer.singleShot(0, self._players_area.sync_height)
         self._sync_hero_state()
 
-    def _open_player_dialog(self) -> None:
-        dlg = PlayerDialog(self._config, self)
-        dlg.playersChanged.connect(self._on_players_changed)
-        dlg.exec()
+    def _current_player_button_names(self) -> list[str]:
+        names: list[str] = []
+        for i in range(self._players_layout.count()):
+            w = self._players_layout.itemAt(i).widget()
+            if isinstance(w, PlayerIconButton) and w.player_name:
+                names.append(w.player_name)
+        return names
+
+    def _on_player_drag_started(self, btn: PlayerIconButton, _global_pos: QPointF) -> None:
+        self._drag_player_btn = btn
+        self._drag_initial_order = self._current_player_button_names()
+
+    def _on_player_drag_moved(self, btn: PlayerIconButton, global_pos: QPointF) -> None:
+        if btn is not self._drag_player_btn:
+            return
+        btns = [
+            w
+            for i in range(self._players_layout.count())
+            if isinstance(w := self._players_layout.itemAt(i).widget(), PlayerIconButton)
+        ]
+        if btn not in btns or len(btns) < 2:
+            return
+
+        # Auto-scroll vertically if dragging near top/bottom edge with >2 rows
+        vbar = self._players_area.verticalScrollBar()
+        if vbar is not None and vbar.maximum() > 0:
+            vp_pos = self._players_area.viewport().mapFromGlobal(global_pos.toPoint())
+            vp_h = self._players_area.viewport().height()
+            if vp_pos.y() < 12:
+                vbar.setValue(vbar.value() - 10)
+            elif vp_pos.y() > vp_h - 12:
+                vbar.setValue(vbar.value() + 10)
+
+        cur_idx = btns.index(btn)
+        local_pos = self._players_area.content_widget.mapFromGlobal(global_pos.toPoint())
+        lx, ly = local_pos.x(), local_pos.y()
+        min_cy = min(w.geometry().center().y() for w in btns)
+        max_cy = max(w.geometry().center().y() for w in btns)
+        clamped_y = max(min_cy, min(max_cy, ly))
+
+        target_idx = 0
+        for w in btns:
+            if w is btn:
+                continue
+            g = w.geometry()
+            if g.bottom() + 2 < clamped_y:
+                target_idx += 1
+            elif g.top() - 3 <= clamped_y <= g.bottom() + 2 and g.center().x() < lx:
+                target_idx += 1
+
+        if target_idx != cur_idx:
+            self._players_layout.moveWidget(btn, target_idx)
+            self._players_area.sync_height()
+
+    def _on_player_drag_finished(self, btn: PlayerIconButton, _global_pos: QPointF) -> None:
+        if btn is not self._drag_player_btn:
+            return
+        self._drag_player_btn = None
+        new_order = self._current_player_button_names()
+        initial_order = self._drag_initial_order
+        self._drag_initial_order = []
+        if not new_order or new_order == initial_order:
+            return
+        players = self._config.get("players", {})
+        ordered = {k: players[k] for k in new_order if k in players}
+        for k, v in players.items():
+            if k not in ordered:
+                ordered[k] = v
+        self._config["players"] = ordered
+        _save_config(self._config)
+        self._refresh_stream_list()
+        self._toast.show_message("已保存播放器顺序")
+
+    def _show_player_context_menu(self, player_name: str, global_pos: QPointF) -> None:
+        players = self._config.get("players", {})
+        if player_name not in players:
+            return
+        menu = QMenu(self)
+        act_edit = menu.addAction("编辑播放器…")
+        is_auto_target = self._effective_auto_play_player() == player_name
+        act_auto = menu.addAction("取消自动播放" if is_auto_target else "设为自动播放目标")
+        menu.addSeparator()
+        act_del = menu.addAction("删除播放器")
+
+        chosen = menu.exec(global_pos.toPoint())
+        if chosen is act_edit:
+            self._edit_player_inline(player_name)
+        elif chosen is act_auto:
+            self._set_auto_play_player("" if is_auto_target else player_name)
+        elif chosen is act_del:
+            self._delete_player_inline(player_name)
+
+    def _add_player_inline(self) -> None:
+        dlg = _PlayerEditDialog("添加播放器", parent=self)
+        if dlg.exec() == _PlayerEditDialog.Accepted and dlg.result_data:
+            name, path, ap, mp, icon_path = dlg.result_data
+            entry = {"path": path, "protocol": ap, "manual_protocol": mp}
+            if icon_path:
+                entry["icon"] = icon_path
+            players = self._config.setdefault("players", {})
+            players[name] = entry
+            _save_config(self._config)
+            self._on_players_changed()
+            self._toast.show_message(f"已添加播放器：{name}")
+
+    def _edit_player_inline(self, old_name: str) -> None:
+        players = self._config.setdefault("players", {})
+        if old_name not in players:
+            return
+        entry = players[old_name]
+        dlg = _PlayerEditDialog(
+            "编辑播放器",
+            name=old_name,
+            path=_get_player_path(entry),
+            auto_proto=_get_player_protocol(entry),
+            manual_proto=_get_player_manual_protocol(entry),
+            icon_path=_get_player_icon(entry),
+            parent=self,
+        )
+        if dlg.exec() == _PlayerEditDialog.Accepted and dlg.result_data:
+            new_name, path, ap, mp, icon_path = dlg.result_data
+            updated = {"path": path, "protocol": ap, "manual_protocol": mp}
+            if icon_path:
+                updated["icon"] = icon_path
+            new_dict = {}
+            for k, v in players.items():
+                if k == old_name:
+                    new_dict[new_name] = updated
+                elif k != new_name:
+                    new_dict[k] = v
+            players.clear()
+            players.update(new_dict)
+            if self._config.get("auto_play_player") == old_name:
+                self._config["auto_play_player"] = new_name
+            _save_config(self._config)
+            self._on_players_changed()
+            self._toast.show_message(f"已更新播放器：{new_name}")
+
+    def _delete_player_inline(self, player_name: str) -> None:
+        players = self._config.setdefault("players", {})
+        if player_name not in players:
+            return
+        if not ask_yes_no(self, "删除播放器", f"确定要删除播放器「{player_name}」吗？", danger=True):
+            return
+        players.pop(player_name, None)
+        if self._config.get("auto_play_player") == player_name:
+            self._config["auto_play_player"] = ""
+            self._config["auto_play"] = False
+        _save_config(self._config)
+        self._on_players_changed()
+        self._toast.show_message(f"已删除播放器：{player_name}")
 
     def _on_players_changed(self) -> None:
+        self._player_icon_cache.clear()
         self._refresh_player_buttons()
         self._refresh_stream_list()
-
-    def _on_auto_play_toggled(self) -> None:
-        on = self._auto_play_chip.isChecked()
-        players = list(self._config.get("players", {}).keys())
-        if on and not self._config.get("auto_play_player") and players:
-            self._config["auto_play_player"] = players[0]
-        self._config["auto_play"] = on
-        _save_config(self._config)
-        self._refresh_player_buttons()
-        if on:
-            target = self._config.get("auto_play_player", "")
-            self._toast.show_message(f"自动播放已开启（{target or '请先添加播放器'}）")
 
     def _on_player_btn_click(self, player_name: str) -> None:
         if not self._player_service.allow_manual_click(self._config):
@@ -1300,10 +1976,7 @@ class MainWindow(FramelessWindow):
     def _try_auto_play(self, url: str) -> None:
         if not self._player_service.allow_auto_play(url):
             return
-        player = self._config.get("auto_play_player", "")
-        if not player:
-            players = list(self._config.get("players", {}).keys())
-            player = players[0] if players else ""
+        player = self._effective_auto_play_player()
         if player:
             self._launch_player(player, url, manual=False)
 
@@ -1361,6 +2034,7 @@ class MainWindow(FramelessWindow):
 
     def _start_recording(self, url: str, output: str, duration: float | None, ffmpeg: str) -> None:
         self._btn_record.setEnabled(False)
+        self._lbl_stream_info.set_record_enabled(False)
         self._btn_open_rec_dir.setVisible(False)
         self._btn_stop_rec.setVisible(True)
         self._rec_progress.setRange(0, 100 if (duration and duration > 0) else 0)
@@ -1368,6 +2042,7 @@ class MainWindow(FramelessWindow):
         self._lbl_rec_info.setStyleSheet(f"color: {TEXT_PRIMARY}; background: transparent;")
         self._lbl_rec_info.setText(f"正在录制 → {Path(output).name}")
         self._rec_strip.setVisible(True)
+        self._sync_splitter_top_floor(enforce_sizes=True)
 
         try:
             self._recorder_service.start(
@@ -1381,7 +2056,9 @@ class MainWindow(FramelessWindow):
             )
         except OSError as exc:
             self._btn_record.setEnabled(bool(self._current_url))
+            self._lbl_stream_info.set_record_enabled(bool(self._current_url))
             self._rec_strip.setVisible(False)
+            self._sync_splitter_top_floor(enforce_sizes=True)
             show_notice(self, "录制失败", f"无法创建输出目录：{exc}", kind="error")
 
     def _on_record_progress(self, text: str, pct: int) -> None:
@@ -1457,6 +2134,8 @@ class MainWindow(FramelessWindow):
             _merge_session_to_history(log_file)
             self._log_handler = None
 
+        self._queue_window.allow_close = True
+        self._queue_window.close()
         self._tray.hide()
         event.accept()
         QApplication.quit()
@@ -1507,7 +2186,10 @@ def run_app() -> None:
     crash_fh = _enable_crash_faulthandler()
     try:
         app = QApplication.instance() or QApplication(sys.argv)
+        app.setStyle(CompactToolTipStyle(app.style().objectName()))
         app.setFont(ui_font())
+        QToolTip.setFont(ui_font(9, bold=False))
+        app.setPalette(build_light_palette())
         app.setStyleSheet(build_app_stylesheet())
         app.setQuitOnLastWindowClosed(False)
 

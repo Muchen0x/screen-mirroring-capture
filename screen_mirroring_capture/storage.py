@@ -107,6 +107,12 @@ def _get_player_manual_protocol(entry: str | dict) -> str:
     return "auto"
 
 
+def _get_player_icon(entry: str | dict) -> str:
+    if isinstance(entry, dict):
+        return str(entry.get("icon", "") or "")
+    return ""
+
+
 def _parse_port(raw: object) -> int | None:
     """Parse a port entry.
 

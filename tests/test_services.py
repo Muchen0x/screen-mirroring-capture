@@ -189,10 +189,10 @@ class TestPlayerService(unittest.TestCase):
 
     def test_debounce_helpers(self) -> None:
         svc = PlayerService()
-        cfg = {"manual_click_debounce": 2.0}
+        cfg = {"manual_click_debounce": 9.9}  # ignored: fixed MANUAL_CLICK_DEBOUNCE_SEC
         self.assertTrue(svc.allow_manual_click(cfg, now=10.0))
-        self.assertFalse(svc.allow_manual_click(cfg, now=11.0))
-        self.assertTrue(svc.allow_manual_click(cfg, now=12.1))
+        self.assertFalse(svc.allow_manual_click(cfg, now=10.0 + svc.MANUAL_CLICK_DEBOUNCE_SEC - 0.1))
+        self.assertTrue(svc.allow_manual_click(cfg, now=10.0 + svc.MANUAL_CLICK_DEBOUNCE_SEC + 0.05))
 
         u = _stream("same.m3u8")
         self.assertTrue(svc.allow_auto_play(u, cooldown=2.0, now=20.0))

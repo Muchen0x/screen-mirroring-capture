@@ -74,12 +74,15 @@ class PlayerService:
         self._auto_play_last_url: str = ""
         self._auto_play_last_ts: float = 0.0
 
+    # Fixed click debounce interval (seconds) to prevent accidental double-launch
+    # without making normal rapid switching feel sluggish.
+    MANUAL_CLICK_DEBOUNCE_SEC = 0.8
+
     # ── Debounce ─────────────────────────────────────────────
 
-    def allow_manual_click(self, config: dict, *, now: float | None = None) -> bool:
+    def allow_manual_click(self, config: dict | None = None, *, now: float | None = None) -> bool:
         ts = time.monotonic() if now is None else now
-        debounce = float(config.get("manual_click_debounce", 2.0))
-        if ts - self._last_manual_click_time < debounce:
+        if ts - self._last_manual_click_time < self.MANUAL_CLICK_DEBOUNCE_SEC:
             return False
         self._last_manual_click_time = ts
         return True

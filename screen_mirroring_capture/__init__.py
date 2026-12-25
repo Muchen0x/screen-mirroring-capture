@@ -77,7 +77,7 @@ def capture(
     audio_duration: float | None = None,
     stop_event: threading.Event | None = None,
     bind_ip: str | None = None,
-    continuous: bool = False,
+    continuous: bool | Callable[[], bool] = False,
 ) -> str | None:
     """Start fake casting receivers and block until a URL is captured.
 
@@ -96,8 +96,9 @@ def capture(
                     stops waiting and returns ``None``.
         bind_ip: Optional IP address to bind services to. When set,
                  overrides auto-detection via ``get_lan_ip()``.
-        continuous: If True, keep waiting after each URL capture until
-                    stop_event is set. Calls on_url for each URL.
+        continuous: If True (or a callable returning True), keep waiting after
+                    each URL capture until stop_event is set or continuous
+                    becomes False. Calls on_url for each URL.
 
     Returns:
         The captured stream/video URL, or ``None`` if stopped early.
@@ -123,15 +124,24 @@ def capture(
     local_ip = bind_ip if bind_ip else get_lan_ip()
     dev_uuid = f"uuid:{uuid.uuid4()}"
 
+    def _is_continuous() -> bool:
+        return bool(continuous()) if callable(continuous) else bool(continuous)
+
     result: list[str] = []
     event = threading.Event()
+    handle_lock = threading.Lock()
+    single_done = False
 
     def _handle(url: str) -> None:
-        if not continuous and result:
-            return
-        result.append(url)
-        if len(result) > _MAX_COLLECTED:
-            del result[:-_MAX_COLLECTED]
+        nonlocal single_done
+        with handle_lock:
+            if single_done:
+                return
+            if not _is_continuous():
+                single_done = True
+            result.append(url)
+            if len(result) > _MAX_COLLECTED:
+                del result[:-_MAX_COLLECTED]
         if on_url:
             on_url(url)
         event.set()
@@ -230,11 +240,14 @@ def capture(
     try:
         if stop_event is not None:
             while not stop_event.is_set():
-                if event.wait(timeout=0.2):
-                    if continuous:
-                        event.clear()
-                    else:
+                with handle_lock:
+                    if single_done:
                         break
+                if event.wait(timeout=0.2):
+                    with handle_lock:
+                        if single_done:
+                            break
+                        event.clear()
         else:
             event.wait()
     except KeyboardInterrupt:
@@ -248,4 +261,4 @@ def capture(
 
     if not result:
         return None
-    return result[-1] if continuous else result[0]
+    return result[-1]

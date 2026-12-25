@@ -1,4 +1,4 @@
-"""Unified frameless dialogs: Confirm, Notice, Input, Ports, Record, and Player management."""
+"""Unified frameless dialogs: Confirm, Notice, Input, Ports, Record, and Player editor."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ try:
 except ImportError:  # pragma: no cover
     shiboken6 = None  # type: ignore[assignment]
 
-from PySide6.QtCore import QObject, Qt, Signal
+from PySide6.QtCore import QObject, QSize, Qt, Signal
 from PySide6.QtWidgets import (
     QComboBox,
     QFileDialog,
@@ -20,8 +20,6 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
-    QListWidget,
-    QListWidgetItem,
     QScrollArea,
     QVBoxLayout,
     QWidget,
@@ -32,13 +30,9 @@ from ..media import _FORMAT_OPTIONS, _detect_format, _format_duration, _get_dura
 from ..storage import (
     _DEFAULT_PORTS,
     _PROTOCOL_HELP,
-    _get_player_manual_protocol,
-    _get_player_path,
-    _get_player_protocol,
     _parse_port,
-    _save_config,
 )
-from .controls import CardFrame, RoundButton, WheelSelector
+from .controls import CardFrame, RoundButton, WheelSelector, install_overlay_scrollbar
 from .frameless import FramelessDialog
 from .theme import (
     ACCENT,
@@ -47,7 +41,9 @@ from .theme import (
     TEXT_PRIMARY,
     TEXT_SECONDARY,
     WARNING,
+    resolve_player_icon,
     ui_font,
+    wrap_url_lines,
 )
 
 
@@ -93,7 +89,7 @@ def ask_yes_no(parent: QWidget | None, title: str, message: str, *, danger: bool
     lbl = QLabel(message, dlg.body_widget)
     lbl.setWordWrap(True)
     lbl.setMaximumWidth(340)
-    lbl.setFont(ui_font(9.2))
+    lbl.setFont(ui_font(9.0))
     lay.addWidget(lbl)
 
     row = QHBoxLayout()
@@ -119,7 +115,7 @@ def show_notice(parent: QWidget | None, title: str, message: str, *, kind: str =
     lbl = QLabel(message, dlg.body_widget)
     lbl.setWordWrap(True)
     lbl.setMaximumWidth(360)
-    lbl.setFont(ui_font(9.2))
+    lbl.setFont(ui_font(9.0))
     if kind == "error":
         lbl.setStyleSheet(f"color: {ERROR};")
     lay.addWidget(lbl)
@@ -150,6 +146,7 @@ def ask_text(
     lay.setSpacing(8)
 
     lbl = QLabel(label, dlg.body_widget)
+    lbl.setFont(ui_font(9.0))
     lbl.setStyleSheet(f"color: {TEXT_SECONDARY};")
     lay.addWidget(lbl)
 
@@ -271,19 +268,24 @@ class RecordDialog(FramelessDialog):
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
 
         root = QVBoxLayout(self.body_widget)
-        root.setContentsMargins(12, 8, 12, 12)
+        root.setContentsMargins(0, 10, 0, 14)
         root.setSpacing(10)
 
         scroll = QScrollArea(self.body_widget)
+        scroll.setObjectName("RecordScroll")
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QScrollArea.NoFrame)
-        scroll.setStyleSheet(f"background: {BG_SURFACE};")
+        scroll.setStyleSheet(f"QScrollArea#RecordScroll {{ background: {BG_SURFACE}; border: none; }}")
+        scroll.viewport().setObjectName("RecordScrollViewport")
+        scroll.viewport().setStyleSheet(f"QWidget#RecordScrollViewport {{ background: {BG_SURFACE}; }}")
         inner = QWidget()
-        inner.setStyleSheet(f"background: {BG_SURFACE};")
+        inner.setObjectName("RecordInner")
+        inner.setStyleSheet(f"QWidget#RecordInner {{ background: {BG_SURFACE}; }}")
         v = QVBoxLayout(inner)
-        v.setContentsMargins(0, 0, 4, 0)
+        v.setContentsMargins(14, 0, 14, 0)
         v.setSpacing(10)
         scroll.setWidget(inner)
+        self._vbar_overlay = install_overlay_scrollbar(scroll)
         root.addWidget(scroll, 1)
 
         # Card 1: Stream & output
@@ -295,6 +297,7 @@ class RecordDialog(FramelessDialog):
 
         g1.addWidget(QLabel("流地址", card1), 0, 0)
         self._url_edit = QLineEdit(url, card1)
+        self._url_edit.setToolTip(wrap_url_lines(url))
         self._url_edit.editingFinished.connect(self._on_url_changed)
         g1.addWidget(self._url_edit, 0, 1, 1, 2)
 
@@ -381,6 +384,7 @@ class RecordDialog(FramelessDialog):
 
         # Footer buttons
         footer = QHBoxLayout()
+        footer.setContentsMargins(14, 0, 14, 0)
         footer.addStretch(1)
         btn_cancel = RoundButton("取消", parent=self.body_widget)
         btn_start = RoundButton("开始录制", variant="primary", parent=self.body_widget)
@@ -443,6 +447,7 @@ class RecordDialog(FramelessDialog):
 
     def _on_url_changed(self) -> None:
         url = self._url_edit.text().strip()
+        self._url_edit.setToolTip(wrap_url_lines(url))
         if not url:
             return
         if not self._fmt_touched:
@@ -519,7 +524,7 @@ class RecordDialog(FramelessDialog):
         self.accept()
 
 
-# ── PlayerDialog ─────────────────────────────────────────────
+# ── PlayerEditDialog ─────────────────────────────────────────
 
 
 class _PlayerEditDialog(FramelessDialog):
@@ -533,11 +538,12 @@ class _PlayerEditDialog(FramelessDialog):
         path: str = "",
         auto_proto: str = "auto",
         manual_proto: str = "auto",
+        icon_path: str = "",
         parent: QWidget | None = None,
     ):
         super().__init__(title, parent, resizable=False)
-        self.setFixedWidth(420)
-        self.result_data: tuple[str, str, str, str] | None = None
+        self.setFixedWidth(448)
+        self.result_data: tuple[str, str, str, str, str] | None = None
 
         lay = QVBoxLayout(self.body_widget)
         lay.setContentsMargins(14, 10, 14, 14)
@@ -551,26 +557,48 @@ class _PlayerEditDialog(FramelessDialog):
 
         g.addWidget(QLabel("名称", card), 0, 0)
         self._name_edit = QLineEdit(name, card)
-        g.addWidget(self._name_edit, 0, 1, 1, 2)
+        g.addWidget(self._name_edit, 0, 1, 1, 3)
 
         g.addWidget(QLabel("路径", card), 1, 0)
         self._path_edit = QLineEdit(path, card)
+        self._path_edit.textChanged.connect(self._update_icon_preview)
         btn_browse = RoundButton("浏览", height=26, parent=card)
         btn_browse.clicked.connect(self._browse)
-        g.addWidget(self._path_edit, 1, 1)
-        g.addWidget(btn_browse, 1, 2)
+        g.addWidget(self._path_edit, 1, 1, 1, 2)
+        g.addWidget(btn_browse, 1, 3)
 
-        g.addWidget(QLabel("自动协议", card), 2, 0)
+        g.addWidget(QLabel("图标", card), 2, 0)
+        icon_row = QHBoxLayout()
+        icon_row.setContentsMargins(0, 0, 0, 0)
+        icon_row.setSpacing(6)
+        self._icon_preview = QLabel(card)
+        self._icon_preview.setFixedSize(26, 26)
+        self._icon_preview.setAlignment(Qt.AlignCenter)
+        icon_row.addWidget(self._icon_preview)
+        self._icon_edit = QLineEdit(icon_path, card)
+        self._icon_edit.setPlaceholderText("留空则自动提取播放器图标")
+        self._icon_edit.textChanged.connect(self._update_icon_preview)
+        icon_row.addWidget(self._icon_edit, 1)
+        btn_icon_browse = RoundButton("选择", height=26, parent=card)
+        btn_icon_browse.clicked.connect(self._browse_icon)
+        icon_row.addWidget(btn_icon_browse)
+        btn_icon_clear = RoundButton("默认", variant="subtle", height=26, parent=card)
+        btn_icon_clear.setToolTip("清除自定义图标，恢复自动提取")
+        btn_icon_clear.clicked.connect(self._icon_edit.clear)
+        icon_row.addWidget(btn_icon_clear)
+        g.addLayout(icon_row, 2, 1, 1, 3)
+
+        g.addWidget(QLabel("自动协议", card), 3, 0)
         self._auto_combo = QComboBox(card)
         self._auto_combo.addItems(["auto", "direct", "playlist", "ipc"])
         self._auto_combo.setCurrentText(auto_proto)
-        g.addWidget(self._auto_combo, 2, 1, 1, 2)
+        g.addWidget(self._auto_combo, 3, 1, 1, 3)
 
-        g.addWidget(QLabel("手动协议", card), 3, 0)
+        g.addWidget(QLabel("手动协议", card), 4, 0)
         self._manual_combo = QComboBox(card)
         self._manual_combo.addItems(["auto", "direct", "playlist", "ipc"])
         self._manual_combo.setCurrentText(manual_proto)
-        g.addWidget(self._manual_combo, 3, 1, 1, 2)
+        g.addWidget(self._manual_combo, 4, 1, 1, 3)
 
         lay.addWidget(card)
 
@@ -587,7 +615,12 @@ class _PlayerEditDialog(FramelessDialog):
         row.addWidget(btn_ok)
         lay.addLayout(row)
 
+        self._update_icon_preview()
         self.adjustSize()
+
+    def _update_icon_preview(self) -> None:
+        ic = resolve_player_icon(self._path_edit.text().strip(), self._icon_edit.text().strip(), size=24)
+        self._icon_preview.setPixmap(ic.pixmap(QSize(24, 24)))
 
     def _browse(self) -> None:
         p, _ = QFileDialog.getOpenFileName(
@@ -598,167 +631,27 @@ class _PlayerEditDialog(FramelessDialog):
             if not self._name_edit.text().strip():
                 self._name_edit.setText(Path(p).stem)
 
+    def _browse_icon(self) -> None:
+        p, _ = QFileDialog.getOpenFileName(
+            self,
+            "选择播放器图标",
+            self._icon_edit.text().strip() or self._path_edit.text().strip(),
+            "图标或图片 (*.ico *.png *.svg *.jpg *.jpeg *.webp *.bmp *.exe);;所有文件 (*.*)",
+        )
+        if p:
+            self._icon_edit.setText(p)
+
     def _confirm(self) -> None:
         n = self._name_edit.text().strip()
         p = self._path_edit.text().strip()
         if not n or not p:
             show_notice(self, "提示", "请填写播放器名称与路径")
             return
-        self.result_data = (n, p, self._auto_combo.currentText(), self._manual_combo.currentText())
+        self.result_data = (
+            n,
+            p,
+            self._auto_combo.currentText(),
+            self._manual_combo.currentText(),
+            self._icon_edit.text().strip(),
+        )
         self.accept()
-
-
-class PlayerDialog(FramelessDialog):
-    """Manage configured media players (add/edit/remove/reorder)."""
-
-    playersChanged = Signal()
-
-    def __init__(self, config: dict, parent: QWidget | None = None):
-        super().__init__("播放器管理", parent, resizable=True)
-        self.resize(520, 380)
-        self._config = config
-        self._players: dict = config.setdefault("players", {})
-
-        lay = QVBoxLayout(self.body_widget)
-        lay.setContentsMargins(12, 8, 12, 12)
-        lay.setSpacing(10)
-
-        card = CardFrame(self.body_widget)
-        cl = QVBoxLayout(card)
-        cl.setContentsMargins(6, 6, 6, 6)
-
-        self._list = QListWidget(card)
-        self._list.setStyleSheet(
-            "QListWidget { border: none; background: transparent; }"
-            "QListWidget::item { padding: 7px 10px; border-radius: 6px; }"
-            "QListWidget::item:selected { background-color: #E8F2FC; color: #0078D7; }"
-            "QListWidget::item:hover:!selected { background-color: #F6F7F9; }"
-        )
-        self._list.itemDoubleClicked.connect(lambda _item: self._edit())
-        self._list.currentRowChanged.connect(self._on_select)
-        cl.addWidget(self._list)
-        lay.addWidget(card, 1)
-
-        self._lbl_path = QLabel("", self.body_widget)
-        self._lbl_path.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 8.4pt;")
-        self._lbl_path.setWordWrap(True)
-        lay.addWidget(self._lbl_path)
-
-        row = QHBoxLayout()
-        row.setSpacing(6)
-        for text, fn in [
-            ("添加", self._add),
-            ("编辑", self._edit),
-            ("上移", lambda: self._move(-1)),
-            ("下移", lambda: self._move(1)),
-            ("删除", self._remove),
-        ]:
-            b = RoundButton(text, variant="danger" if text == "删除" else "outline", parent=self.body_widget)
-            b.clicked.connect(fn)
-            row.addWidget(b)
-        row.addStretch(1)
-        btn_close = RoundButton("完成", variant="primary", parent=self.body_widget)
-        btn_close.clicked.connect(self.accept)
-        row.addWidget(btn_close)
-        lay.addLayout(row)
-
-        self._refresh()
-
-    def _refresh(self, select_name: str | None = None) -> None:
-        self._list.clear()
-        for name, entry in self._players.items():
-            ap = _get_player_protocol(entry)
-            mp = _get_player_manual_protocol(entry)
-            item = QListWidgetItem(f"{name}    ·  自动:{ap}  /  手动:{mp}")
-            item.setData(Qt.UserRole, name)
-            item.setToolTip(_get_player_path(entry))
-            self._list.addItem(item)
-            if select_name and name == select_name:
-                self._list.setCurrentItem(item)
-        if self._list.count() > 0 and self._list.currentRow() < 0:
-            self._list.setCurrentRow(0)
-        self._on_select(self._list.currentRow())
-
-    def _selected_name(self) -> str | None:
-        item = self._list.currentItem()
-        return item.data(Qt.UserRole) if item else None
-
-    def _on_select(self, _row: int) -> None:
-        name = self._selected_name()
-        if name and name in self._players:
-            self._lbl_path.setText(f"路径：{_get_player_path(self._players[name])}")
-        else:
-            self._lbl_path.setText("")
-
-    def _add(self) -> None:
-        p, _ = QFileDialog.getOpenFileName(
-            self, "选择播放器可执行文件", "", "可执行文件 (*.exe);;所有文件 (*.*)"
-        )
-        if not p:
-            return
-        dlg = _PlayerEditDialog("添加播放器", name=Path(p).stem, path=p, parent=self)
-        if dlg.exec() == FramelessDialog.Accepted and dlg.result_data:
-            name, path, ap, mp = dlg.result_data
-            self._players[name] = {"path": path, "protocol": ap, "manual_protocol": mp}
-            _save_config(self._config)
-            self._refresh(select_name=name)
-            self.playersChanged.emit()
-
-    def _edit(self) -> None:
-        old_name = self._selected_name()
-        if not old_name or old_name not in self._players:
-            return
-        entry = self._players[old_name]
-        dlg = _PlayerEditDialog(
-            "编辑播放器",
-            name=old_name,
-            path=_get_player_path(entry),
-            auto_proto=_get_player_protocol(entry),
-            manual_proto=_get_player_manual_protocol(entry),
-            parent=self,
-        )
-        if dlg.exec() == FramelessDialog.Accepted and dlg.result_data:
-            new_name, path, ap, mp = dlg.result_data
-            new_dict = {}
-            for k, v in self._players.items():
-                if k == old_name:
-                    new_dict[new_name] = {"path": path, "protocol": ap, "manual_protocol": mp}
-                else:
-                    new_dict[k] = v
-            self._players.clear()
-            self._players.update(new_dict)
-            if self._config.get("auto_play_player") == old_name:
-                self._config["auto_play_player"] = new_name
-            _save_config(self._config)
-            self._refresh(select_name=new_name)
-            self.playersChanged.emit()
-
-    def _move(self, delta: int) -> None:
-        name = self._selected_name()
-        if not name:
-            return
-        keys = list(self._players.keys())
-        idx = keys.index(name)
-        nxt = idx + delta
-        if not (0 <= nxt < len(keys)):
-            return
-        keys[idx], keys[nxt] = keys[nxt], keys[idx]
-        ordered = {k: self._players[k] for k in keys}
-        self._players.clear()
-        self._players.update(ordered)
-        _save_config(self._config)
-        self._refresh(select_name=name)
-        self.playersChanged.emit()
-
-    def _remove(self) -> None:
-        name = self._selected_name()
-        if not name:
-            return
-        if not ask_yes_no(self, "删除播放器", f"确定要删除播放器「{name}」吗？", danger=True):
-            return
-        self._players.pop(name, None)
-        if self._config.get("auto_play_player") == name:
-            self._config["auto_play_player"] = ""
-        _save_config(self._config)
-        self._refresh()
-        self.playersChanged.emit()

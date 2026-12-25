@@ -31,28 +31,35 @@ class TestSingleInstance(unittest.TestCase):
     """Tests for SingleInstance acquire, duplicate detection, activation callback, and release."""
 
     def test_acquire_activate_and_release(self) -> None:
+        from screen_mirroring_capture import single_instance as si_mod
+
         unique_name = f"SMC_Test_{os.getpid()}_{time.monotonic_ns()}"
-        primary = SingleInstance(unique_name)
-        secondary = SingleInstance(unique_name)
-        activated = threading.Event()
+        with (
+            mock.patch.object(si_mod, "_APP_KEY", unique_name),
+            mock.patch.object(si_mod, "_MUTEX_NAME", "Local\\" + unique_name),
+            mock.patch.object(si_mod, "_EVENT_NAME", "Local\\" + unique_name + "_activate"),
+        ):
+            primary = SingleInstance(unique_name)
+            secondary = SingleInstance(unique_name)
+            activated = threading.Event()
 
-        try:
-            self.assertTrue(primary.acquire())
-            self.assertFalse(secondary.acquire())
+            try:
+                self.assertTrue(primary.acquire())
+                self.assertFalse(secondary.acquire())
 
-            primary.listen(activated.set)
-            self.assertTrue(secondary.request_activate())
-            self.assertTrue(activated.wait(timeout=2.0))
-        finally:
-            secondary.release()
-            primary.release()
+                primary.listen(activated.set)
+                self.assertTrue(secondary.request_activate())
+                self.assertTrue(activated.wait(timeout=2.0))
+            finally:
+                secondary.release()
+                primary.release()
 
-        # After primary releases, a fresh instance can acquire the same name again
-        third = SingleInstance(unique_name)
-        try:
-            self.assertTrue(third.acquire())
-        finally:
-            third.release()
+            # After primary releases, a fresh instance can acquire the same name again
+            third = SingleInstance(unique_name)
+            try:
+                self.assertTrue(third.acquire())
+            finally:
+                third.release()
 
 
 class TestStorageAtomicLogTrim(unittest.TestCase):

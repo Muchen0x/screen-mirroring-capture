@@ -14,9 +14,9 @@ from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QCoreApplication, QEvent, QPoint, QRect, QSize
-from PySide6.QtGui import QCloseEvent
-from PySide6.QtWidgets import QApplication, QPushButton
+from PySide6.QtCore import QCoreApplication, QEvent, QPoint, QPointF, QRect, QSize, Qt
+from PySide6.QtGui import QCloseEvent, QMouseEvent, QWheelEvent
+from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QWidget
 
 from screen_mirroring_capture import capture as real_capture
 from screen_mirroring_capture import media, storage
@@ -31,7 +31,7 @@ from screen_mirroring_capture.ui.controls import (
     WheelSelector,
 )
 from screen_mirroring_capture.ui.dialogs import (
-    PlayerDialog,
+    _PlayerEditDialog,
     PortsDialog,
     RecordDialog,
     validate_windows_filename,
@@ -114,6 +114,82 @@ class TestQtControls(unittest.TestCase):
         w.setValue(-5)
         self.assertEqual(w.value(), 0)
         w.deleteLater()
+
+    def test_wheel_selector_fast_drag_normalizes_offset(self) -> None:
+        w = WheelSelector(0, 59)
+        w.setValue(10)
+        press = QMouseEvent(
+            QEvent.Type.MouseButtonPress,
+            QPointF(30.0, 75.0),
+            QPointF(30.0, 75.0),
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        w.mousePressEvent(press)
+        # Fast drag upward by 10.3 items (309 px)
+        move = QMouseEvent(
+            QEvent.Type.MouseMove,
+            QPointF(30.0, 75.0 - 10.3 * WheelSelector.ITEM_H),
+            QPointF(30.0, 75.0 - 10.3 * WheelSelector.ITEM_H),
+            Qt.MouseButton.NoButton,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        w.mouseMoveEvent(move)
+        self.assertEqual(w.value(), 20)
+        self.assertGreaterEqual(w._offset, -0.5)
+        self.assertLess(w._offset, 0.5)
+        rel = QMouseEvent(
+            QEvent.Type.MouseButtonRelease,
+            QPointF(30.0, 75.0 - 10.3 * WheelSelector.ITEM_H),
+            QPointF(30.0, 75.0 - 10.3 * WheelSelector.ITEM_H),
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        w.mouseReleaseEvent(rel)
+        self.assertEqual(w._offset, 0.0)
+        w.deleteLater()
+
+    def test_wheel_selector_scroll_exits_inline_edit(self) -> None:
+        w = WheelSelector(0, 59)
+        w.setValue(5)
+        dbl = QMouseEvent(
+            QEvent.Type.MouseButtonDblClick,
+            QPointF(30.0, 75.0),
+            QPointF(30.0, 75.0),
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        w.mouseDoubleClickEvent(dbl)
+        self.assertIsNotNone(w._edit)
+        w._edit.setText("12")
+        wheel = QWheelEvent(
+            QPointF(30.0, 75.0),
+            QPointF(30.0, 75.0),
+            QPoint(0, 0),
+            QPoint(0, -120),
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+            Qt.ScrollPhase.NoScrollPhase,
+            False,
+        )
+        QCoreApplication.sendEvent(w._edit, wheel)
+        self.assertIsNone(w._edit)
+        self.assertEqual(w.value(), 13)
+        w.deleteLater()
+
+    def test_flyout_shows_concrete_default_save_dir(self) -> None:
+        fly = SettingsFlyout({}, {"save_dir": ""})
+        texts = [lbl.text() for lbl in fly.findChildren(QLabel)]
+        self.assertNotIn("默认", texts)
+        expected_dir = str(Path.home() / "Videos")
+        self.assertTrue(any("Videos" in t for t in texts))
+        tooltips = [child.toolTip() for child in fly.findChildren(QWidget) if child.toolTip()]
+        self.assertTrue(any(expected_dir in tip for tip in tooltips))
+        fly.deleteLater()
 
 
 class TestLogPanelAndStreamList(unittest.TestCase):
@@ -201,14 +277,14 @@ class TestMainWindowAndDialogs(unittest.TestCase):
                 w.show()
                 QCoreApplication.processEvents()
 
-                # Responsive layout switch: <820px single column, >=820px two columns
-                w.resize(740, 620)
+                # Independent queue window toggles open & closed cleanly
+                self.assertFalse(w.is_queue_window_visible)
+                w._toggle_queue_window()
                 QCoreApplication.processEvents()
-                self.assertFalse(w._is_wide_layout)
-
-                w.resize(960, 680)
+                self.assertTrue(w.is_queue_window_visible)
+                w._toggle_queue_window()
                 QCoreApplication.processEvents()
-                self.assertTrue(w._is_wide_layout)
+                self.assertFalse(w.is_queue_window_visible)
 
                 # Capture a stream URL
                 url = _test_stream("live/stream.m3u8")
@@ -237,14 +313,17 @@ class TestMainWindowAndDialogs(unittest.TestCase):
                 QCoreApplication.processEvents()
                 self.assertIsNone(w._flyout)
 
+                # Titlebar no longer has standalone player manager button
+                self.assertFalse(hasattr(w, "_btn_players"))
+
                 # Instantiate modal dialogs cleanly
                 d_ports = PortsDialog({"dlna": 18080, "airplay": 7000, "cast": 8009}, w)
                 d_rec = RecordDialog(w, url, str(tmp_path), None)
-                d_player = PlayerDialog(w._config, w)
+                d_player_edit = _PlayerEditDialog("编辑播放器", parent=w)
                 QCoreApplication.processEvents()
                 d_ports.close()
                 d_rec.close()
-                d_player.close()
+                d_player_edit.close()
 
                 # Clean shutdown must call QApplication.quit()
                 w._quitting = True
@@ -263,12 +342,12 @@ class TestMainWindowAndDialogs(unittest.TestCase):
             # Strict signature binding against real screen_mirroring_capture.capture
             real_sig.bind(**kwargs)
             recorded_calls.append(kwargs)
-            if kwargs.get("continuous"):
-                on_url = kwargs.get("on_url")
-                assert callable(on_url)
-                on_url(url_cont)
-                return None
-            return url_single
+            cont_arg = kwargs.get("continuous")
+            is_cont = bool(cont_arg()) if callable(cont_arg) else bool(cont_arg)
+            on_url = kwargs.get("on_url")
+            assert callable(on_url)
+            on_url(url_cont if is_cont else url_single)
+            return url_cont if is_cont else url_single
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -292,7 +371,7 @@ class TestMainWindowAndDialogs(unittest.TestCase):
                 w._proto_chips["dlna"].set_active(True)
                 w._proto_chips["airplay"].set_active(True)
                 w._proto_chips["cast"].set_active(False)
-                w._continuous_chip.setChecked(False)
+                w._set_continuous(False)
                 w._start_capture()
                 assert w._capture_thread is not None
                 w._capture_thread.join(timeout=3.0)
@@ -306,12 +385,13 @@ class TestMainWindowAndDialogs(unittest.TestCase):
                 self.assertEqual(c1["cast_port"], 18009)
                 self.assertEqual(c1["protocols"], ["dlna", "airplay"])
                 self.assertIsNone(c1["bind_ip"])
-                self.assertFalse(c1["continuous"])
-                self.assertNotIn("on_url", c1)
+                self.assertTrue(callable(c1["continuous"]))
+                self.assertFalse(c1["continuous"]())
+                self.assertTrue(callable(c1["on_url"]))
                 self.assertEqual(w._current_url, url_single)
 
                 # 2. Continuous mode with explicit bind_ip
-                w._continuous_chip.setChecked(True)
+                w._set_continuous(True)
                 w._bind_ip = "192.168.1.50"
                 w._start_capture()
                 assert w._capture_thread is not None
@@ -321,7 +401,8 @@ class TestMainWindowAndDialogs(unittest.TestCase):
                 self.assertEqual(len(recorded_calls), 2)
                 c2 = recorded_calls[1]
                 self.assertEqual(c2["bind_ip"], "192.168.1.50")
-                self.assertTrue(c2["continuous"])
+                self.assertTrue(callable(c2["continuous"]))
+                self.assertTrue(c2["continuous"]())
                 self.assertTrue(callable(c2["on_url"]))
                 self.assertEqual(w._current_url, url_cont)
 
@@ -611,6 +692,149 @@ class TestMainWindowAndDialogs(unittest.TestCase):
                 w.close()
                 QCoreApplication.processEvents()
 
+    def test_player_bar_drag_reorder_right_click_edit_delete_and_add_icon(self) -> None:
+        """Player bar supports trailing '+' icon, long-press drag reorder, and inline edit/delete."""
+        from PySide6.QtCore import QPointF
+        from screen_mirroring_capture.ui.controls import AddPlayerButton, PlayerIconButton
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            p_cfg, p_hist, p_log = self._create_isolated_window(tmp_path)
+
+            with (
+                p_cfg,
+                p_hist,
+                p_log,
+                mock.patch.object(QApplication, "quit"),
+            ):
+                w = MainWindow()
+                w._config["players"] = {
+                    "MPV": {"path": "C:/mpv.exe", "protocol": "auto", "manual_protocol": "auto"},
+                    "PotPlayer": {"path": "C:/pot.exe", "protocol": "auto", "manual_protocol": "auto"},
+                    "VLC": {"path": "C:/vlc.exe", "protocol": "auto", "manual_protocol": "auto"},
+                }
+                w._config["auto_play"] = True
+                w._config["auto_play_player"] = "MPV"
+                w._current_url = ""
+                w._refresh_player_buttons()
+                w.show()
+                QCoreApplication.processEvents()
+
+                widgets = [w._players_layout.itemAt(i).widget() for i in range(w._players_layout.count())]
+                player_btns = [x for x in widgets if isinstance(x, PlayerIconButton)]
+                add_icon_btns = [x for x in widgets if isinstance(x, AddPlayerButton)]
+
+                self.assertEqual([b.player_name for b in player_btns], ["MPV", "PotPlayer", "VLC"])
+                self.assertEqual(len(add_icon_btns), 1)
+                self.assertIs(widgets[-1], add_icon_btns[0])
+                self.assertTrue(add_icon_btns[0].isEnabled())
+                # Player icons stay enabled for drag/right-click even without URL, but not playable
+                self.assertTrue(all(b.isEnabled() and not b.is_playable for b in player_btns))
+
+                # Real mouse click emits clicked only when playable
+                from PySide6.QtCore import QEvent
+                from PySide6.QtGui import QMouseEvent
+                btn_mpv, _btn_pot, btn_vlc = player_btns
+                click_hits: list[str] = []
+                btn_mpv.clicked.connect(lambda _=False: click_hits.append("MPV"))
+                lp = QPointF(btn_mpv.rect().center())
+                gp = QPointF(btn_mpv.mapToGlobal(btn_mpv.rect().center()))
+                QApplication.sendEvent(btn_mpv, QMouseEvent(QEvent.MouseButtonPress, lp, gp, Qt.LeftButton, Qt.LeftButton, Qt.NoModifier))
+                QApplication.sendEvent(btn_mpv, QMouseEvent(QEvent.MouseButtonRelease, lp, gp, Qt.LeftButton, Qt.NoButton, Qt.NoModifier))
+                self.assertEqual(click_hits, [])
+
+                btn_mpv.set_playable(True)
+                QApplication.sendEvent(btn_mpv, QMouseEvent(QEvent.MouseButtonPress, lp, gp, Qt.LeftButton, Qt.LeftButton, Qt.NoModifier))
+                QApplication.sendEvent(btn_mpv, QMouseEvent(QEvent.MouseButtonRelease, lp, gp, Qt.LeftButton, Qt.NoButton, Qt.NoModifier))
+                self.assertEqual(click_hits, ["MPV"])
+
+                # Long-press drag reorder: move MPV past VLC
+                target_global = w._players_area.content_widget.mapToGlobal(btn_vlc.geometry().center())
+                w._on_player_drag_started(btn_mpv, QPointF(0.0, 0.0))
+                w._on_player_drag_moved(btn_mpv, QPointF(float(target_global.x() + 20), float(target_global.y())))
+                w._on_player_drag_finished(btn_mpv, QPointF(float(target_global.x() + 20), float(target_global.y())))
+                self.assertEqual(list(w._config["players"].keys()), ["PotPlayer", "VLC", "MPV"])
+
+                # Inline edit preserves order and updates auto_play_player on rename
+                class _FakeEditDlg:
+                    Accepted = 1
+
+                    def __init__(self, *args, **kwargs):
+                        self.result_data = ("MPV-New", "C:/mpv2.exe", "ipc", "direct", "")
+
+                    def exec(self):
+                        return self.Accepted
+
+                with mock.patch("screen_mirroring_capture.ui.main_window._PlayerEditDialog", _FakeEditDlg):
+                    w._edit_player_inline("MPV")
+                self.assertEqual(list(w._config["players"].keys()), ["PotPlayer", "VLC", "MPV-New"])
+                self.assertEqual(w._config["auto_play_player"], "MPV-New")
+
+                # Inline add appends player
+                class _FakeAddDlg:
+                    Accepted = 1
+
+                    def __init__(self, *args, **kwargs):
+                        self.result_data = ("IINA", "C:/iina.exe", "auto", "auto", "")
+
+                    def exec(self):
+                        return self.Accepted
+
+                with mock.patch("screen_mirroring_capture.ui.main_window._PlayerEditDialog", _FakeAddDlg):
+                    w._add_player_inline()
+                self.assertEqual(list(w._config["players"].keys()), ["PotPlayer", "VLC", "MPV-New", "IINA"])
+
+                # Inline delete removes player and clears auto_play_player when matching
+                with mock.patch("screen_mirroring_capture.ui.main_window.ask_yes_no", return_value=True):
+                    w._delete_player_inline("MPV-New")
+                self.assertEqual(list(w._config["players"].keys()), ["PotPlayer", "VLC", "IINA"])
+                self.assertEqual(w._config["auto_play_player"], "")
+
+                # Many players wrap into 2+ rows, cap viewport height at 2 rows, and support 2D drag reorder
+                w._config["players"] = {
+                    f"P{i}": {"path": f"C:/p{i}.exe", "protocol": "auto", "manual_protocol": "auto"}
+                    for i in range(14)
+                }
+                w._refresh_player_buttons()
+                w.resize(520, 620)
+                QCoreApplication.processEvents()
+                w._players_area.sync_height()
+                QCoreApplication.processEvents()
+
+                self.assertEqual(w._players_area.height(), w._players_area.max_visible_height)
+                many_btns = [
+                    w._players_layout.itemAt(i).widget()
+                    for i in range(w._players_layout.count())
+                    if isinstance(w._players_layout.itemAt(i).widget(), PlayerIconButton)
+                ]
+                self.assertGreater(many_btns[-1].geometry().y(), many_btns[0].geometry().y())
+
+                # Drag P0 from row 0 onto a button on row 1
+                row1_btn = next(b for b in many_btns if b.geometry().y() > many_btns[0].geometry().y())
+                row1_idx = many_btns.index(row1_btn)
+                dst_global = w._players_area.content_widget.mapToGlobal(row1_btn.geometry().center())
+                w._on_player_drag_started(many_btns[0], QPointF(0.0, 0.0))
+                w._on_player_drag_moved(many_btns[0], QPointF(float(dst_global.x() + 18), float(dst_global.y())))
+                w._on_player_drag_finished(many_btns[0], QPointF(float(dst_global.x() + 18), float(dst_global.y())))
+                new_keys = list(w._config["players"].keys())
+                self.assertEqual(new_keys[row1_idx], "P0")
+
+                # Titlebar houses record button next to more; Hero no longer has standalone auto-play chip
+                self.assertFalse(hasattr(w, "_auto_play_chip"))
+                self.assertIs(w._btn_record.parent(), w.title_bar)
+
+                # Setting auto_play_player enables auto-play; clearing cancels it
+                w._set_auto_play_player("P1")
+                self.assertEqual(w._effective_auto_play_player(), "P1")
+                self.assertTrue(w._config["auto_play"])
+                w._set_auto_play_player("")
+                self.assertEqual(w._effective_auto_play_player(), "")
+                self.assertFalse(w._config["auto_play"])
+
+                w._quitting = True
+                w.close()
+                QCoreApplication.processEvents()
+
 
 class TestPhaseBPolishAndResilience(unittest.TestCase):
     """Phase B regression tests: Win32/DPI, flyout clamp & sync, stream_list uid/debounce, log_panel, dialogs, controls."""
@@ -637,14 +861,21 @@ class TestPhaseBPolishAndResilience(unittest.TestCase):
         )
 
         win = FramelessWindow("TestFrameless")
-        with mock.patch("screen_mirroring_capture.ui.frameless.apply_dwm_round_corners") as mock_dwm:
+        self.assertFalse(win.testAttribute(Qt.WA_TranslucentBackground))
+        self.assertTrue(win.testAttribute(Qt.WA_OpaquePaintEvent))
+        self.assertTrue(bool(win.windowFlags() & Qt.NoDropShadowWindowHint))
+        with mock.patch("screen_mirroring_capture.ui.frameless.disable_dwm_frame_and_rounding") as mock_disable:
+            win.show()
+            QCoreApplication.processEvents()
+            if sys.platform == "win32":
+                mock_disable.assert_called_once_with(win)
             with mock.patch.object(win, "isMaximized", return_value=True):
                 win.changeEvent(QEvent(QEvent.WindowStateChange))
-            mock_dwm.assert_called_with(win, rounded=False)
+            self.assertEqual(win._outer_layout.contentsMargins().left(), 0)
 
             with mock.patch.object(win, "isMaximized", return_value=False):
                 win.changeEvent(QEvent(QEvent.WindowStateChange))
-            mock_dwm.assert_called_with(win, rounded=True)
+            self.assertEqual(win._outer_layout.contentsMargins().left(), 1)
         win.close()
         win.deleteLater()
 
@@ -684,15 +915,18 @@ class TestPhaseBPolishAndResilience(unittest.TestCase):
             "toggle_minimize_to_tray": lambda v: calls.append(("tray", v)),
         }
         fly = SettingsFlyout(callbacks, state)
+        self.assertTrue(bool(fly.windowFlags() & Qt.NoDropShadowWindowHint))
+        row_texts = [lbl.text() for lbl in fly.findChildren(QLabel)]
+        for removed in ("设备名称", "协议端口与默认", "自动播放目标", "播放策略"):
+            self.assertNotIn(removed, row_texts)
+        self.assertIn("手动播放时杀旧进程", row_texts)
+        self.assertIn("全局直连", row_texts)
         fly._sync_toggle("manual_kill_prev", "toggle_manual_kill", True)
         fly._sync_toggle("force_direct", "toggle_force_direct", True)
-        fly._sync_value("mpv_ipc_mode", "set_ipc_mode", "replace")
         self.assertTrue(fly._state["manual_kill_prev"])
         self.assertTrue(fly._state["force_direct"])
-        self.assertEqual(fly._state["mpv_ipc_mode"], "replace")
         self.assertIn(("manual_kill", True), calls)
         self.assertIn(("force_direct", True), calls)
-        self.assertIn(("ipc", "replace"), calls)
         fly.close()
         fly.deleteLater()
 
@@ -742,9 +976,26 @@ class TestPhaseBPolishAndResilience(unittest.TestCase):
                 uid2 = w._playlist_urls[1]["uid"]
                 self.assertNotEqual(uid1, uid2)
 
-                w._on_list_item_delete(w._playlist_urls[0], is_history=False)
+                with mock.patch("screen_mirroring_capture.ui.main_window.ask_yes_no", return_value=False) as mock_ask:
+                    w._on_list_item_delete(w._playlist_urls[0], is_history=False)
+                    mock_ask.assert_called_once()
+                self.assertEqual(len(w._playlist_urls), 2)
+
+                with mock.patch("screen_mirroring_capture.ui.main_window.ask_yes_no", return_value=True) as mock_ask:
+                    w._on_list_item_delete(w._playlist_urls[0], is_history=False)
+                    mock_ask.assert_called_once()
                 self.assertEqual(len(w._playlist_urls), 1)
                 self.assertEqual(w._playlist_urls[0]["uid"], uid2)
+
+                with mock.patch("screen_mirroring_capture.ui.main_window.ask_yes_no", return_value=False) as mock_ask:
+                    w._clear_list(is_history=False)
+                    mock_ask.assert_called_once()
+                self.assertEqual(len(w._playlist_urls), 1)
+
+                with mock.patch("screen_mirroring_capture.ui.main_window.ask_yes_no", return_value=True) as mock_ask:
+                    w._clear_list(is_history=False)
+                    mock_ask.assert_called_once()
+                self.assertEqual(len(w._playlist_urls), 0)
 
                 w._quitting = True
                 w.close()
@@ -853,6 +1104,385 @@ class TestPhaseBPolishAndResilience(unittest.TestCase):
         self.assertTrue(lbl._timer.isActive())
         lbl.close()
         lbl.deleteLater()
+
+    def test_start_button_right_click_toggles_continuous_and_paints_modes(self) -> None:
+        """Right-clicking StartButton toggles continuous capture and updates visual state & tooltip."""
+        from PySide6.QtCore import QPointF, Qt
+        from PySide6.QtGui import QMouseEvent, QPixmap
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            with (
+                mock.patch.object(storage, "CONFIG_FILE", tmp_path / "config.json"),
+                mock.patch.object(storage, "HISTORY_FILE", tmp_path / "history.json"),
+                mock.patch.object(storage, "LOG_DIR", tmp_path / "logs"),
+                mock.patch.object(QApplication, "quit"),
+            ):
+                w = MainWindow()
+                self.assertFalse(hasattr(w, "_continuous_chip"))
+                initial = bool(w._config.get("continuous", False))
+                self.assertEqual(w._start_btn.continuous, initial)
+                self.assertEqual(w._continuous_event.is_set(), initial)
+
+                # Right-click StartButton to toggle continuous mode
+                pos = QPointF(w._start_btn.width() / 2.0, w._start_btn.height() / 2.0)
+                ev = QMouseEvent(
+                    QMouseEvent.MouseButtonPress,
+                    pos,
+                    w._start_btn.mapToGlobal(pos),
+                    Qt.RightButton,
+                    Qt.RightButton,
+                    Qt.NoModifier,
+                )
+                w._start_btn.mousePressEvent(ev)
+                QCoreApplication.processEvents()
+
+                toggled = not initial
+                self.assertEqual(w._start_btn.continuous, toggled)
+                self.assertEqual(w._continuous_event.is_set(), toggled)
+                self.assertEqual(bool(w._config.get("continuous", False)), toggled)
+                if toggled:
+                    self.assertIn("持续捕获", w._start_btn.toolTip())
+                else:
+                    self.assertIn("单次捕获", w._start_btn.toolTip())
+
+                # Verify painting across all modes and that continuous vs single renders distinctly
+                for mode in ("idle", "running"):
+                    w._start_btn.set_mode(mode)
+                    w._start_btn.set_continuous(False)
+                    pm_single = QPixmap(w._start_btn.size())
+                    w._start_btn.render(pm_single)
+                    w._start_btn.set_continuous(True)
+                    pm_cont = QPixmap(w._start_btn.size())
+                    w._start_btn.render(pm_cont)
+                    self.assertFalse(pm_single.isNull())
+                    self.assertFalse(pm_cont.isNull())
+                    self.assertNotEqual(pm_single.toImage(), pm_cont.toImage())
+
+                w._start_btn.set_mode("working")
+                pm_work = QPixmap(w._start_btn.size())
+                w._start_btn.render(pm_work)
+                self.assertFalse(pm_work.isNull())
+
+                w._quitting = True
+                w.close()
+                QCoreApplication.processEvents()
+
+    def test_continuous_toggle_takes_effect_immediately_while_running(self) -> None:
+        """Toggling continuous capture mid-session takes effect immediately without restarting capture."""
+        captured_cb: list = []
+        received_urls: list[str] = []
+        stop_ev = threading.Event()
+        cont_ev = threading.Event()  # starts False (single-shot)
+        ready_ev = threading.Event()
+
+        def fake_make_upnp_handler(*, device_uuid, friendly_name, on_url, on_play=None):
+            captured_cb.append(on_url)
+            ready_ev.set()
+            return object
+
+        class FakeServer:
+            def __init__(self, *_a, **_kw):
+                pass
+
+            def serve_forever(self):
+                pass
+
+            def shutdown(self):
+                pass
+
+            def server_close(self):
+                pass
+
+        class FakeSSDP:
+            error = None
+
+            def __init__(self, *_a, **_kw):
+                pass
+
+            def start(self):
+                pass
+
+            def stop(self):
+                pass
+
+        out_box: list[str | None] = []
+
+        def run_cap():
+            out_box.append(
+                real_capture(
+                    name="LiveToggleTV",
+                    protocols=["dlna"],
+                    stop_event=stop_ev,
+                    on_url=received_urls.append,
+                    continuous=cont_ev.is_set,
+                )
+            )
+
+        with (
+            mock.patch("screen_mirroring_capture.make_upnp_handler", side_effect=fake_make_upnp_handler),
+            mock.patch("screen_mirroring_capture.ReceiverHTTPServer", FakeServer),
+            mock.patch("screen_mirroring_capture.SSDPAdvertiser", FakeSSDP),
+            mock.patch("screen_mirroring_capture.get_lan_ip", return_value="127.0.0.1"),
+        ):
+            t = threading.Thread(target=run_cap, daemon=True)
+            t.start()
+            self.assertTrue(ready_ev.wait(timeout=2.0))
+            handle_url = captured_cb[0]
+
+            # 1. Started in single mode -> switch to continuous BEFORE first URL
+            cont_ev.set()
+            handle_url(_test_stream("live1.m3u8"))
+            t.join(timeout=0.35)
+            self.assertTrue(t.is_alive(), "Switching to continuous mid-run must keep listening after URL 1")
+
+            # 2. Second URL in continuous mode still keeps listening
+            handle_url(_test_stream("live2.m3u8"))
+            t.join(timeout=0.35)
+            self.assertTrue(t.is_alive(), "Continuous mode must keep listening after URL 2")
+
+            # 3. Switch back to single mode -> next URL is captured and stops session immediately
+            cont_ev.clear()
+            handle_url(_test_stream("live3.m3u8"))
+            t.join(timeout=2.0)
+            self.assertFalse(t.is_alive(), "Switching back to single mode must stop after next captured URL")
+
+            self.assertEqual(
+                received_urls,
+                [_test_stream("live1.m3u8"), _test_stream("live2.m3u8"), _test_stream("live3.m3u8")],
+            )
+            self.assertEqual(out_box, [_test_stream("live3.m3u8")])
+
+    def test_url_tooltips_wrap_and_cap_long_urls(self) -> None:
+        """All URL tooltips wrap long URLs into multiple bounded lines and stay idempotent."""
+        from screen_mirroring_capture.ui.stream_list import _StreamRow
+        from screen_mirroring_capture.ui.theme import format_tooltip_urls, wrap_url_lines
+
+        short_url = _test_stream("short.m3u8")
+        self.assertEqual(wrap_url_lines(short_url), short_url)
+
+        long_url = _test_stream("a" * 130 + "/live.m3u8?token=" + "b" * 240)
+        wrapped = wrap_url_lines(long_url, width=56, max_lines=5)
+        lines = wrapped.splitlines()
+        self.assertLessEqual(len(lines), 5)
+        self.assertTrue(all(len(ln) <= 56 for ln in lines))
+        self.assertIn("…", wrapped)
+        # Idempotent when passed through global tooltip formatter
+        self.assertEqual(format_tooltip_urls(wrapped), wrapped)
+
+        # _StreamRow tooltip wraps URL while preserving remark and time lines
+        row = _StreamRow(
+            {"url": long_url, "remark": "测试备注", "time": "2026-12-25 23:15:00"},
+            uid="u1",
+            is_history=False,
+        )
+        tip_lines = row.toolTip().splitlines()
+        self.assertEqual(tip_lines[0], "备注：测试备注")
+        self.assertEqual(tip_lines[-1], "时间：2026-12-25 23:15:00")
+        url_lines = tip_lines[1:-1]
+        self.assertGreater(len(url_lines), 1)
+        self.assertLessEqual(len(url_lines), 5)
+        self.assertTrue(all(len(ln) <= 56 for ln in url_lines))
+        row.deleteLater()
+
+    def test_queue_window_magnetic_docking_and_lifecycle(self) -> None:
+        """QueueWindow supports PotPlayer-style magnetic docking, detent hysteresis, and MainWindow sync."""
+        from PySide6.QtCore import QRect
+        from screen_mirroring_capture.ui.queue_window import (
+            DockEdge,
+            QueueWindow,
+            SnapAxisState,
+            WMSZ_BOTTOM,
+            compute_docked_bounds,
+            detect_dock,
+            resolve_initial_bounds,
+            snap_move,
+            snap_resize,
+        )
+
+        main_r = QRect(200, 150, 540, 460)  # right=740, bottom=610
+        work = [QRect(0, 0, 1920, 1040)]
+
+        # 1. Default initial placement docks 0px flush on right edge, top aligned
+        init_r = resolve_initial_bounds(None, main_r, work)
+        self.assertEqual(init_r, QRect(740, 150, QueueWindow.DEFAULT_WIDTH, QueueWindow.DEFAULT_HEIGHT))
+        edge, off = detect_dock(init_r, main_r)
+        self.assertEqual(edge, DockEdge.RIGHT)
+        self.assertEqual(off, 0)
+
+        # 2. Compute docked bounds when main window moves
+        moved_main = QRect(320, 210, 540, 460)
+        follow_r = compute_docked_bounds(moved_main, init_r.size(), edge, off)
+        self.assertEqual(follow_r, QRect(860, 210, QueueWindow.DEFAULT_WIDTH, QueueWindow.DEFAULT_HEIGHT))
+
+        # 3. Magnetic move snap: enter at <=10px, hold detent inside <22px, break at >=22px
+        ax, ay = SnapAxisState(), SnapAxisState()
+        r1 = snap_move(QRect(748, 156, 400, 400), main_r, 10, 22, ax, ay)
+        self.assertEqual((r1.x(), r1.y()), (740, 150))
+        self.assertTrue(ax.locked and ay.locked)
+        r2 = snap_move(QRect(760, 168, 400, 400), main_r, 10, 22, ax, ay)
+        self.assertEqual((r2.x(), r2.y()), (740, 150))  # still held in detent
+        r3 = snap_move(QRect(765, 175, 400, 400), main_r, 10, 22, ax, ay)
+        self.assertEqual((r3.x(), r3.y()), (765, 175))  # broken free
+        self.assertFalse(ax.locked or ay.locked)
+
+        # 4. Collinear resize snap: bottom edge aligns to main window bottom (610)
+        rx, ry = SnapAxisState(), SnapAxisState()
+        rs = snap_resize(QRect(740, 150, 400, 454), WMSZ_BOTTOM, main_r, 10, 22, rx, ry)
+        self.assertEqual(rs.y() + rs.height(), 610)
+
+        # 5. Live MainWindow <-> QueueWindow toggle, user-close hide, tray sync, and shutdown
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            with (
+                mock.patch.object(storage, "CONFIG_FILE", tmp_path / "config.json"),
+                mock.patch.object(storage, "HISTORY_FILE", tmp_path / "history.json"),
+                mock.patch.object(storage, "LOG_DIR", tmp_path / "logs"),
+                mock.patch.object(QApplication, "quit"),
+            ):
+                w = MainWindow()
+                w.show()
+                QCoreApplication.processEvents()
+                self.assertFalse(w.is_queue_window_visible)
+
+                w._toggle_queue_window()
+                QCoreApplication.processEvents()
+                self.assertTrue(w.is_queue_window_visible)
+                self.assertTrue(w._config.get("queue_window_visible"))
+                self.assertFalse(w.testAttribute(Qt.WA_TranslucentBackground))
+                self.assertFalse(w._queue_window.testAttribute(Qt.WA_TranslucentBackground))
+                self.assertTrue(w.testAttribute(Qt.WA_OpaquePaintEvent))
+                self.assertTrue(w._queue_window.testAttribute(Qt.WA_OpaquePaintEvent))
+                w_min = w.dynamic_minimum_size()
+                q_min = w._queue_window.dynamic_minimum_size()
+                self.assertGreater(w_min.width(), 0)
+                self.assertGreater(w_min.height(), 0)
+                self.assertGreater(q_min.width(), 0)
+                self.assertGreater(q_min.height(), 0)
+                self.assertEqual((w.minimumWidth(), w.minimumHeight()), (w_min.width(), w_min.height()))
+                self.assertEqual(
+                    (w._queue_window.minimumWidth(), w._queue_window.minimumHeight()),
+                    (q_min.width(), q_min.height()),
+                )
+
+                # Shrinking below dynamic minimum clamps at anti-squeeze boundary
+                saved_w_size = w.size()
+                saved_q_size = w._queue_window.size()
+                w.resize(100, 100)
+                w._queue_window.resize(80, 60)
+                QCoreApplication.processEvents()
+                self.assertGreaterEqual(w.width(), w_min.width())
+                self.assertGreaterEqual(w.height(), w_min.height())
+                self.assertGreaterEqual(w._queue_window.width(), q_min.width())
+                self.assertGreaterEqual(w._queue_window.height(), q_min.height())
+
+                # Collapsing bottom slot adaptively lowers MainWindow minimum height
+                w._collapse_bottom_slot()
+                QCoreApplication.processEvents()
+                collapsed_min = w.dynamic_minimum_size()
+                self.assertLess(collapsed_min.height(), w_min.height())
+                self.assertEqual((w.minimumWidth(), w.minimumHeight()), (collapsed_min.width(), collapsed_min.height()))
+                w._expand_bottom_slot()
+                w.resize(saved_w_size)
+                w._queue_window.resize(saved_q_size)
+                QCoreApplication.processEvents()
+
+                w._queue_dock_edge = DockEdge.BOTTOM
+                w._queue_dock_offset = 0
+                w._queue_dock_offset_phys = 0
+                w._sync_docked_queue_window()
+                QCoreApplication.processEvents()
+                from screen_mirroring_capture.ui.queue_window import get_win32_window_rect
+                m_rect = get_win32_window_rect(w)
+                q_rect = get_win32_window_rect(w._queue_window)
+                self.assertEqual(q_rect.y(), m_rect.y() + m_rect.height())
+
+                # User clicking X hides QueueWindow instead of destroying and syncs MainWindow
+                w._queue_window.close()
+                QCoreApplication.processEvents()
+                self.assertFalse(w.is_queue_window_visible)
+                self.assertFalse(w._config.get("queue_window_visible"))
+
+                # Re-open, hide to tray -> hides queue window; restore -> brings it back
+                w._toggle_queue_window()
+                QCoreApplication.processEvents()
+                self.assertTrue(w.is_queue_window_visible)
+                w._hide_to_tray()
+                QCoreApplication.processEvents()
+                self.assertFalse(w.is_queue_window_visible)
+                w._bring_to_front()
+                QCoreApplication.processEvents()
+                self.assertTrue(w.is_queue_window_visible)
+
+                w._quitting = True
+                w.close()
+                QCoreApplication.processEvents()
+                self.assertTrue(w._queue_window.allow_close)
+
+    def test_swappable_log_queue_slots_and_bottom_height_trim(self) -> None:
+        """Log/Queue panels swap between bottom slot & popup on right-click; bottom collapse trims height."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            with (
+                mock.patch.object(storage, "CONFIG_FILE", tmp_path / "config.json"),
+                mock.patch.object(storage, "HISTORY_FILE", tmp_path / "history.json"),
+                mock.patch.object(storage, "LOG_DIR", tmp_path / "logs"),
+                mock.patch("screen_mirroring_capture.ui.main_window.MainWindow._probe_url_async"),
+                mock.patch.object(QApplication, "quit"),
+            ):
+                w = MainWindow()
+                w.show()
+                QCoreApplication.processEvents()
+
+                # Default: log in bottom slot (visible), queue in popup (hidden)
+                self.assertEqual(w._bottom_panel_kind, "log")
+                self.assertIs(w._log_panel.parentWidget(), w._bottom_slot)
+                self.assertIs(w._stream_list.parentWidget(), w._queue_window.host_widget)
+                self.assertEqual(w._queue_window.windowTitle(), "播放队列")
+
+                # 1) Collapsing bottom slot trims MainWindow height to splitter upper edge
+                h_expanded = w.height()
+                sizes_before = w._splitter.sizes()
+                cut_expected = sizes_before[1] + w._splitter.handleWidth()
+                w._toggle_log_panel()
+                QCoreApplication.processEvents()
+                self.assertFalse(w._bottom_visible)
+                self.assertEqual(w.height(), max(120, h_expanded - cut_expected))
+
+                # Re-expanding restores height
+                w._toggle_log_panel()
+                QCoreApplication.processEvents()
+                self.assertTrue(w._bottom_visible)
+                self.assertGreaterEqual(w.height(), h_expanded - 4)
+
+                # 2) Only log visible (in bottom) -> right-click moves log to popup & trims bottom
+                w._btn_log_toggle.rightClicked.emit()
+                QCoreApplication.processEvents()
+                self.assertEqual(w._bottom_panel_kind, "queue")
+                self.assertFalse(w._bottom_visible)
+                self.assertTrue(w.is_queue_window_visible)
+                self.assertIs(w._log_panel.parentWidget(), w._queue_window.host_widget)
+                self.assertEqual(w._queue_window.windowTitle(), "日志")
+                self.assertFalse(w._log_panel._lbl_title.isVisible())
+
+                # 3) Show queue (now in bottom) -> both visible -> right-click swaps back
+                w._toggle_queue_window()
+                QCoreApplication.processEvents()
+                self.assertTrue(w._bottom_visible)
+                self.assertTrue(w.is_queue_window_visible)
+                w._btn_queue_toggle.rightClicked.emit()
+                QCoreApplication.processEvents()
+                self.assertEqual(w._bottom_panel_kind, "log")
+                self.assertTrue(w._bottom_visible)
+                self.assertTrue(w.is_queue_window_visible)
+                self.assertIs(w._log_panel.parentWidget(), w._bottom_slot)
+                self.assertIs(w._stream_list.parentWidget(), w._queue_window.host_widget)
+                self.assertEqual(w._queue_window.windowTitle(), "播放队列")
+                self.assertTrue(w._log_panel._lbl_title.isVisible())
+
+                w._quitting = True
+                w.close()
+                QCoreApplication.processEvents()
 
 
 if __name__ == "__main__":

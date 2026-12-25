@@ -9,12 +9,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import TextIO
 
-from PySide6.QtCore import QObject, Qt, Signal
+from PySide6.QtCore import QObject, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QPlainTextEdit, QVBoxLayout, QWidget
 
 from ..storage import LOG_DIR, _clear_log_files, _load_recent_logs
-from .controls import CardFrame, LogBadgeBar, RoundButton, SegmentedToggle
+from .controls import CardFrame, LogBadgeBar, RoundButton, SegmentedToggle, install_overlay_scrollbar
 from .theme import (
     ACCENT,
     BG_SURFACE,
@@ -129,7 +129,8 @@ class LogPanel(QWidget):
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
-        self.setStyleSheet(f"background-color: {BG_SURFACE};")
+        self.setObjectName("LogPanel")
+        self.setStyleSheet(f"QWidget#LogPanel {{ background-color: {BG_SURFACE}; }}")
         self._tab = "current"
         self._history_loaded = False
         self._active_filter: str | None = None
@@ -137,20 +138,21 @@ class LogPanel(QWidget):
         self._history_entries: list[tuple[str, str]] = []
         self._counts = {"ERROR": 0, "WARNING": 0, "INFO": 0}
 
-        root = QVBoxLayout(self)
-        root.setContentsMargins(10, 4, 10, 8)
-        root.setSpacing(6)
+        self._root_layout = QVBoxLayout(self)
+        self._root_layout.setContentsMargins(5, 4, 5, 5)
+        self._root_layout.setSpacing(6)
 
         # Header row
         header = QHBoxLayout()
-        header.setContentsMargins(2, 0, 2, 0)
+        header.setContentsMargins(0, 0, 0, 0)
         header.setSpacing(8)
 
-        lbl_title = QLabel("日志", self)
-        lbl_title.setFont(ui_font(11.0, bold=False))
-        header.addWidget(lbl_title)
+        self._lbl_title = QLabel("日志", self)
+        self._lbl_title.setFont(ui_font(10.0, bold=True))
+        self._lbl_title.setStyleSheet(f"color: {TEXT_PRIMARY}; background: transparent;")
+        header.addWidget(self._lbl_title)
 
-        self._tab_toggle = SegmentedToggle([("current", "本次"), ("history", "历史")], height=24, parent=self)
+        self._tab_toggle = SegmentedToggle([("current", "本次"), ("history", "历史")], height=26, parent=self)
         self._tab_toggle.changed.connect(self._on_tab_changed)
         header.addWidget(self._tab_toggle)
 
@@ -165,23 +167,49 @@ class LogPanel(QWidget):
         self._btn_clear.clicked.connect(lambda: self.clearRequested.emit(self._tab))
         header.addWidget(self._btn_clear)
 
-        root.addLayout(header)
+        self._root_layout.addLayout(header)
 
-        # White rounded log shell
+        # White rounded log shell (1px inset preserves 8px CardFrame border; overlay scrollbar occupies 0px)
         shell = CardFrame(self)
         shell_lay = QVBoxLayout(shell)
-        shell_lay.setContentsMargins(4, 4, 4, 4)
+        shell_lay.setContentsMargins(1, 1, 1, 1)
         shell_lay.setSpacing(0)
 
         self._text = QPlainTextEdit(shell)
+        self._text.setObjectName("LogText")
+        self._text.setStyleSheet("QPlainTextEdit#LogText { background: transparent; border: none; }")
+        self._text.viewport().setObjectName("LogTextViewport")
+        self._text.viewport().setStyleSheet("QWidget#LogTextViewport { background: transparent; }")
         self._text.setReadOnly(True)
         self._text.setUndoRedoEnabled(False)
         self._text.setFont(mono_font(8.8))
         self._text.setLineWrapMode(QPlainTextEdit.WidgetWidth)
         self._text.setMaximumBlockCount(self.MAX_LINES)
+        self._text.setViewportMargins(8, 6, 8, 6)
+        self._vbar_overlay = install_overlay_scrollbar(self._text)
         shell_lay.addWidget(self._text)
 
-        root.addWidget(shell, 1)
+        self._root_layout.addWidget(shell, 1)
+
+    def set_embedded_mode(self, embedded: bool) -> None:
+        """Adjust outer margins and inline title depending on bottom-slot vs popup hosting."""
+        if embedded:
+            self._root_layout.setContentsMargins(5, 4, 5, 5)
+            self._lbl_title.setVisible(True)
+        else:
+            self._root_layout.setContentsMargins(0, 0, 0, 0)
+            self._lbl_title.setVisible(False)
+
+    def content_minimum_size(self) -> QSize:
+        """Return exact minimum size that keeps header controls and log viewport uncrushed."""
+        m = self._root_layout.contentsMargins()
+        parts: list[int] = []
+        for w in (self._lbl_title, self._tab_toggle, self._badges, self._btn_clear):
+            if not w.isHidden():
+                parts.append(w.sizeHint().width())
+        min_w = m.left() + m.right() + sum(parts) + max(0, len(parts) - 1) * 8 + 8
+        min_h = m.top() + m.bottom() + 26 + 6 + 56
+        return QSize(max(220, min_w), max(88, min_h))
 
     @property
     def current_tab(self) -> str:

@@ -14,12 +14,15 @@ from PySide6.QtWidgets import (
     QDialog,
     QHBoxLayout,
     QLabel,
+    QLayout,
     QLineEdit,
     QScrollArea,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
 
+from .rounded_shell import LayeredRoundedShell
 from .theme import (
     BG_SURFACE,
     BORDER_COLOR,
@@ -30,16 +33,28 @@ from .theme import (
     TITLEBAR_HEIGHT,
     app_icon,
     draw_vector_icon,
+    format_tooltip_urls,
     ui_font,
 )
 
 # Win32 window message & hit-test constants
+_WM_ERASEBKGND = 0x0014
 _WM_GETMINMAXINFO = 0x0024
+_WM_NCCALCSIZE = 0x0083
 _WM_NCHITTEST = 0x0084
 _MONITOR_DEFAULTTONEAREST = 0x00000002
+_DWMWA_NCRENDERING_POLICY = 2
+_DWMNCRP_DISABLED = 1
 _DWMWA_WINDOW_CORNER_PREFERENCE = 33
 _DWMWCP_DONOTROUND = 1
 _DWMWCP_ROUND = 2
+_GWL_STYLE = -16
+_WS_THICKFRAME = 0x00040000
+_SWP_NOSIZE = 0x0001
+_SWP_NOMOVE = 0x0002
+_SWP_NOZORDER = 0x0004
+_SWP_NOACTIVATE = 0x0010
+_SWP_FRAMECHANGED = 0x0020
 
 _HTCLIENT = 1
 _HTCAPTION = 2
@@ -63,6 +78,13 @@ class _WIN32_RECT(ctypes.Structure):
         ("top", ctypes.c_long),
         ("right", ctypes.c_long),
         ("bottom", ctypes.c_long),
+    ]
+
+
+class _WIN32_NCCALCSIZE_PARAMS(ctypes.Structure):
+    _fields_ = [
+        ("rgrc", _WIN32_RECT * 3),
+        ("lppos", ctypes.c_void_p),
     ]
 
 
@@ -101,13 +123,106 @@ def apply_dwm_round_corners(widget: QWidget, *, rounded: bool = True) -> None:
         return
     try:
         hwnd = int(widget.winId())
+        if not hwnd:
+            return
         dwmapi = ctypes.windll.dwmapi
         pref = ctypes.c_int(_DWMWCP_ROUND if rounded else _DWMWCP_DONOTROUND)
         dwmapi.DwmSetWindowAttribute(
-            hwnd, _DWMWA_WINDOW_CORNER_PREFERENCE, ctypes.byref(pref), ctypes.sizeof(pref)
+            ctypes.c_void_p(hwnd),
+            _DWMWA_WINDOW_CORNER_PREFERENCE,
+            ctypes.byref(pref),
+            ctypes.sizeof(pref),
         )
     except Exception:
         pass
+
+
+def disable_dwm_frame_and_rounding(widget: QWidget) -> None:
+    """Disable Win11 DWM non-client drop shadow & system rounding (matches audio-splitter strategy)."""
+    if sys.platform != "win32":
+        return
+    try:
+        hwnd = int(widget.winId())
+        if not hwnd:
+            return
+        hwnd_p = ctypes.c_void_p(hwnd)
+        dwmapi = ctypes.windll.dwmapi
+        policy = ctypes.c_int(_DWMNCRP_DISABLED)
+        dwmapi.DwmSetWindowAttribute(
+            hwnd_p, _DWMWA_NCRENDERING_POLICY, ctypes.byref(policy), ctypes.sizeof(policy)
+        )
+        no_round = ctypes.c_int(_DWMWCP_DONOTROUND)
+        dwmapi.DwmSetWindowAttribute(
+            hwnd_p, _DWMWA_WINDOW_CORNER_PREFERENCE, ctypes.byref(no_round), ctypes.sizeof(no_round)
+        )
+        ctypes.windll.user32.SetWindowPos(
+            hwnd_p,
+            ctypes.c_void_p(0),
+            0,
+            0,
+            0,
+            0,
+            _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOZORDER | _SWP_NOACTIVATE | _SWP_FRAMECHANGED,
+        )
+    except Exception:
+        pass
+
+
+def apply_rounded_window_region(widget: QWidget, *, radius: int = RADIUS, rounded: bool = True) -> None:
+    """Clip an opaque Win32 window to a rounded rectangle (or clear region when maximized) without resize flicker."""
+    if sys.platform != "win32" or not widget.isVisible():
+        return
+    try:
+        hwnd = int(widget.winId())
+        if not hwnd:
+            return
+        user32 = ctypes.windll.user32
+        gdi32 = ctypes.windll.gdi32
+        user32.SetWindowRgn.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_bool]
+        user32.SetWindowRgn.restype = ctypes.c_int
+        if not rounded:
+            if getattr(widget, "_last_rgn_key", None) != (hwnd, 0, 0, False):
+                widget._last_rgn_key = (hwnd, 0, 0, False)
+                user32.SetWindowRgn(ctypes.c_void_p(hwnd), None, True)
+            return
+        rc = _WIN32_RECT()
+        if not user32.GetWindowRect(ctypes.c_void_p(hwnd), ctypes.byref(rc)):
+            return
+        w_px = rc.right - rc.left
+        h_px = rc.bottom - rc.top
+        if w_px <= 0 or h_px <= 0:
+            return
+        dpr = max(1.0, float(widget.devicePixelRatioF()))
+        diam = max(2, int(round(radius * 2 * dpr)))
+        key = (hwnd, w_px, h_px, diam)
+        if getattr(widget, "_last_rgn_key", None) == key:
+            return
+        gdi32.CreateRoundRectRgn.argtypes = [
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int
+        ]
+        gdi32.CreateRoundRectRgn.restype = ctypes.c_void_p
+        rgn = gdi32.CreateRoundRectRgn(0, 0, w_px + 1, h_px + 1, diam, diam)
+        if rgn:
+            widget._last_rgn_key = key
+            if not user32.SetWindowRgn(ctypes.c_void_p(hwnd), rgn, True):
+                gdi32.DeleteObject(ctypes.c_void_p(rgn))
+    except Exception:
+        pass
+
+
+def _win32_erasebkgnd(msg_ptr) -> tuple[bool, int]:
+    """Swallow WM_ERASEBKGND to prevent white/black GDI flash during live window resize."""
+    if sys.platform != "win32":
+        return False, 0
+    try:
+        from ctypes import wintypes
+
+        msg = wintypes.MSG.from_address(int(msg_ptr))
+        if msg.message == _WM_ERASEBKGND:
+            return True, 1
+    except Exception:
+        pass
+    return False, 0
 
 
 class CaptionButton(QAbstractButton):
@@ -199,13 +314,14 @@ class TitleBar(QWidget):
         self.setAttribute(Qt.WA_StyledBackground, False)
 
         self._layout = QHBoxLayout(self)
-        self._layout.setContentsMargins(10, 0, 4, 0)
+        self._layout.setContentsMargins(8, 0, 6, 0)
         self._layout.setSpacing(2)
 
         self._icon_label: QLabel | None = None
         if show_icon:
             self._icon_label = QLabel(self)
             self._icon_label.setFixedSize(16, 16)
+            self._icon_label.setStyleSheet("background: transparent;")
             ico = app_icon()
             if not ico.isNull():
                 self._icon_label.setPixmap(ico.pixmap(QSize(16, 16)))
@@ -215,8 +331,9 @@ class TitleBar(QWidget):
         self._title_label = QLabel(title, self)
         self._title_label.setFont(ui_font(9.2, bold=False))
         self._title_label.setStyleSheet(f"color: {TEXT_PRIMARY}; background: transparent;")
-        self._layout.addWidget(self._title_label)
-        self._layout.addStretch(1)
+        self._title_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self._title_label.setMinimumWidth(64)
+        self._layout.addWidget(self._title_label, 1)
 
         # Container for custom tool icons placed left of caption controls
         self._actions_layout = QHBoxLayout()
@@ -325,13 +442,78 @@ def _win32_getminmaxinfo(widget: QWidget, msg_ptr) -> tuple[bool, int]:
         mmi.ptMaxSize.y = max_h
 
         dpr = widget.devicePixelRatioF() or 1.0
-        min_w = widget.minimumWidth()
-        min_h = widget.minimumHeight()
-        if min_w > 0:
-            mmi.ptMinTrackSize.x = max(mmi.ptMinTrackSize.x, int(round(min_w * dpr)))
-        if min_h > 0:
-            mmi.ptMinTrackSize.y = max(mmi.ptMinTrackSize.y, int(round(min_h * dpr)))
+        dyn_fn = getattr(widget, "dynamic_minimum_size", None)
+        dyn_sz = dyn_fn() if callable(dyn_fn) else None
+        if dyn_sz is not None:
+            min_w = dyn_sz.width()
+            min_h = dyn_sz.height()
+        else:
+            min_w = widget.minimumWidth()
+            min_h = widget.minimumHeight()
+        mmi.ptMinTrackSize.x = max(1, int(round(min_w * dpr))) if min_w > 0 else 1
+        mmi.ptMinTrackSize.y = max(1, int(round(min_h * dpr))) if min_h > 0 else 1
         return True, 0
+    except Exception:
+        pass
+    return False, 0
+
+
+def _apply_win32_resizable_style(widget: QWidget) -> None:
+    """Enable Win32 WS_THICKFRAME on frameless windows so native edge/corner resizing works."""
+    if sys.platform != "win32":
+        return
+    try:
+        hwnd = int(widget.winId())
+        if not hwnd:
+            return
+        user32 = ctypes.windll.user32
+        get_long = getattr(user32, "GetWindowLongPtrW", user32.GetWindowLongW)
+        set_long = getattr(user32, "SetWindowLongPtrW", user32.SetWindowLongW)
+        get_long.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        get_long.restype = ctypes.c_ssize_t
+        set_long.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_ssize_t]
+        set_long.restype = ctypes.c_ssize_t
+        style = get_long(hwnd, _GWL_STYLE)
+        if not (style & _WS_THICKFRAME):
+            set_long(hwnd, _GWL_STYLE, style | _WS_THICKFRAME)
+            user32.SetWindowPos(
+                ctypes.c_void_p(hwnd),
+                None,
+                0,
+                0,
+                0,
+                0,
+                _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOZORDER | _SWP_NOACTIVATE | _SWP_FRAMECHANGED,
+            )
+    except Exception:
+        pass
+
+
+def _win32_nccalcsize(msg_ptr) -> tuple[bool, int]:
+    """Remove non-client frame margins added by WS_THICKFRAME while keeping maximized work-area fit."""
+    if sys.platform != "win32":
+        return False, 0
+    try:
+        from ctypes import wintypes
+
+        msg = wintypes.MSG.from_address(int(msg_ptr))
+        if msg.message != _WM_NCCALCSIZE:
+            return False, 0
+        if msg.wParam:
+            user32 = ctypes.windll.user32
+            if user32.IsZoomed(msg.hWnd):
+                hmon = user32.MonitorFromWindow(msg.hWnd, _MONITOR_DEFAULTTONEAREST)
+                if hmon:
+                    mi = _WIN32_MONITORINFO()
+                    mi.cbSize = ctypes.sizeof(_WIN32_MONITORINFO)
+                    if user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                        params = _WIN32_NCCALCSIZE_PARAMS.from_address(msg.lParam)
+                        rc = params.rgrc[0]
+                        rc.left = max(rc.left, mi.rcWork.left)
+                        rc.top = max(rc.top, mi.rcWork.top)
+                        rc.right = min(rc.right, mi.rcWork.right)
+                        rc.bottom = min(rc.bottom, mi.rcWork.bottom)
+            return True, 0
     except Exception:
         pass
     return False, 0
@@ -354,7 +536,7 @@ def _win32_nchittest(widget: QWidget, msg_ptr, titlebar: TitleBar | None, resiza
         gy = ctypes.c_short((lp >> 16) & 0xFFFF).value
 
         win_rect = _WIN32_RECT()
-        if not ctypes.windll.user32.GetWindowRect(msg.hWnd, ctypes.byref(win_rect)):
+        if not ctypes.windll.user32.GetWindowRect(ctypes.c_void_p(int(msg.hWnd)), ctypes.byref(win_rect)):
             return False, 0
 
         rx = gx - win_rect.left
@@ -402,8 +584,61 @@ class GlobalInteractionFilter(QObject):
     2. Clicking blank surface clears text-input focus.
     """
 
+    _TIP_STYLESHEET = (
+        'QLabel, QToolTip {'
+        ' background-color: #FFFFFF;'
+        ' color: #1F2328;'
+        ' border: 1px solid #E2E6ED;'
+        ' border-radius: 0px;'
+        ' padding: 3px 6px;'
+        ' margin: 0px;'
+        ' font-family: "Microsoft YaHei UI";'
+        ' font-size: 9pt;'
+        ' font-weight: 400;'
+        ' font-style: normal;'
+        ' }'
+    )
+
+    def _enforce_tooltip_font(self, obj: QObject) -> None:
+        if obj.property("_tip_enforcing"):
+            return
+        obj.setProperty("_tip_enforcing", True)
+        try:
+            target_font = ui_font(9, bold=False)
+            cur_font = obj.font() if hasattr(obj, "font") else None
+            if cur_font is None or cur_font.family() != target_font.family() or cur_font.pointSizeF() != target_font.pointSizeF() or cur_font.bold():
+                set_font = getattr(obj, "setFont", None)
+                if callable(set_font):
+                    set_font(target_font)
+            set_ss = getattr(obj, "setStyleSheet", None)
+            if callable(set_ss) and obj.styleSheet() != self._TIP_STYLESHEET:
+                set_ss(self._TIP_STYLESHEET)
+            get_text = getattr(obj, "text", None)
+            set_text = getattr(obj, "setText", None)
+            if callable(get_text) and callable(set_text):
+                cur_text = get_text()
+                if isinstance(cur_text, str) and "://" in cur_text:
+                    wrapped = format_tooltip_urls(cur_text)
+                    if wrapped != cur_text:
+                        set_text(wrapped)
+            set_margin = getattr(obj, "setMargin", None)
+            if callable(set_margin):
+                set_margin(0)
+                obj.setContentsMargins(0, 0, 0, 0)
+            adjust = getattr(obj, "adjustSize", None)
+            if callable(adjust):
+                adjust()
+        finally:
+            obj.setProperty("_tip_enforcing", False)
+
     def eventFilter(self, obj: QObject, event: QEvent) -> bool:
         et = event.type()
+        if (
+            et in (QEvent.Show, QEvent.Polish, QEvent.FontChange, QEvent.StyleChange)
+            and obj.metaObject().className() == "QTipLabel"
+        ):
+            self._enforce_tooltip_font(obj)
+            return False
         if et == QEvent.Wheel:
             if isinstance(obj, (QComboBox, QAbstractSpinBox)):
                 # Only allow wheel on combo when its popup is open
@@ -433,19 +668,25 @@ class FramelessWindow(QWidget):
     def __init__(self, title: str, *, show_min: bool = True, show_max: bool = True, resizable: bool = True, parent: QWidget | None = None):
         super().__init__(parent)
         self._resizable = resizable
+        self._win32_resize_applied = False
         self.setWindowTitle(title)
         self.setWindowFlags(
             Qt.Window
             | Qt.FramelessWindowHint
             | Qt.WindowSystemMenuHint
+            | Qt.NoDropShadowWindowHint
             | (Qt.WindowMinimizeButtonHint if show_min else Qt.Widget)
             | (Qt.WindowMaximizeButtonHint if show_max else Qt.Widget)
         )
+        self.setAttribute(Qt.WA_OpaquePaintEvent, True)
+        self._dwm_frame_disabled_hwnd = 0
+        self.rounded_shell = LayeredRoundedShell()
         ico = app_icon()
         if not ico.isNull():
             self.setWindowIcon(ico)
 
         self._outer_layout = QVBoxLayout(self)
+        self._outer_layout.setSizeConstraint(QLayout.SetNoConstraint)
         self._outer_layout.setContentsMargins(1, 1, 1, 1)
         self._outer_layout.setSpacing(0)
 
@@ -456,7 +697,8 @@ class FramelessWindow(QWidget):
         self._outer_layout.addWidget(self.title_bar)
 
         self.body_widget = QWidget(self)
-        self.body_widget.setStyleSheet("background: transparent;")
+        self.body_widget.setObjectName("FramelessBody")
+        self.body_widget.setStyleSheet("QWidget#FramelessBody { background: transparent; }")
         self._outer_layout.addWidget(self.body_widget, 1)
 
     def _toggle_maximize(self) -> None:
@@ -467,7 +709,31 @@ class FramelessWindow(QWidget):
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
-        apply_dwm_round_corners(self, rounded=not self.isMaximized())
+        if self._resizable and not self._win32_resize_applied:
+            self._win32_resize_applied = True
+            _apply_win32_resizable_style(self)
+        hwnd = int(self.winId()) if sys.platform == "win32" else 0
+        if hwnd and self._dwm_frame_disabled_hwnd != hwnd:
+            self._dwm_frame_disabled_hwnd = hwnd
+            disable_dwm_frame_and_rounding(self)
+        self.rounded_shell.sync(self, active=not self.isMaximized())
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self.rounded_shell.sync(self, active=not self.isMaximized())
+
+    def moveEvent(self, event) -> None:
+        super().moveEvent(event)
+        self.rounded_shell.sync(self, active=not self.isMaximized())
+
+    def hideEvent(self, event) -> None:
+        super().hideEvent(event)
+        self.rounded_shell.hide_shell()
+
+    def closeEvent(self, event) -> None:
+        super().closeEvent(event)
+        if event.isAccepted():
+            self.rounded_shell.dispose()
 
     def changeEvent(self, event: QEvent) -> None:
         super().changeEvent(event)
@@ -476,11 +742,23 @@ class FramelessWindow(QWidget):
             self.title_bar.sync_maximized(is_max)
             m = 0 if is_max else 1
             self._outer_layout.setContentsMargins(m, m, m, m)
-            apply_dwm_round_corners(self, rounded=not is_max)
+            self.rounded_shell.sync(self, active=not is_max)
             self.update()
+        elif event.type() == QEvent.ActivationChange and self.isActiveWindow():
+            self.rounded_shell.sync_z_order(self)
 
     def nativeEvent(self, event_type, message):
         if event_type in (b"windows_generic_MSG", "windows_generic_MSG"):
+            self.rounded_shell.sync_on_window_pos_changing(
+                self, message, active=self.isVisible() and not self.isMaximized()
+            )
+            handled, result = _win32_erasebkgnd(message)
+            if handled:
+                return True, result
+            if self._resizable:
+                handled, result = _win32_nccalcsize(message)
+                if handled:
+                    return True, result
             handled, result = _win32_getminmaxinfo(self, message)
             if handled:
                 return True, result
@@ -492,9 +770,8 @@ class FramelessWindow(QWidget):
     def paintEvent(self, _event) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, True)
-        if self.isMaximized():
-            p.fillRect(self.rect(), QColor(BG_SURFACE))
-        else:
+        p.fillRect(self.rect(), QColor(BG_SURFACE))
+        if not self.isMaximized() and not self.rounded_shell.is_shown:
             p.setPen(QPen(QColor(BORDER_COLOR), 1.0))
             p.setBrush(QColor(BG_SURFACE))
             p.drawRoundedRect(QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0), RADIUS, RADIUS)
@@ -506,6 +783,7 @@ class FramelessDialog(QDialog):
     def __init__(self, title: str, parent: QWidget | None = None, *, resizable: bool = True):
         super().__init__(parent)
         self._resizable = resizable
+        self._win32_resize_applied = False
         self.setWindowTitle(title)
         self.setWindowFlags(Qt.Dialog | Qt.FramelessWindowHint)
         ico = app_icon()
@@ -528,15 +806,23 @@ class FramelessDialog(QDialog):
         self._outer_layout.addWidget(self.title_bar)
 
         self.body_widget = QWidget(self)
-        self.body_widget.setStyleSheet("background: transparent;")
+        self.body_widget.setObjectName("FramelessBody")
+        self.body_widget.setStyleSheet("QWidget#FramelessBody { background: transparent; }")
         self._outer_layout.addWidget(self.body_widget, 1)
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
+        if self._resizable and not self._win32_resize_applied:
+            self._win32_resize_applied = True
+            _apply_win32_resizable_style(self)
         apply_dwm_round_corners(self)
 
     def nativeEvent(self, event_type, message):
         if event_type in (b"windows_generic_MSG", "windows_generic_MSG"):
+            if self._resizable:
+                handled, result = _win32_nccalcsize(message)
+                if handled:
+                    return True, result
             handled, result = _win32_nchittest(self, message, self.title_bar, self._resizable)
             if handled:
                 return True, result

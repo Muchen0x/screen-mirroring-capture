@@ -10,11 +10,14 @@ Visual craft aligns with audio-splitter:
 from __future__ import annotations
 
 import math
+import os
+import shutil
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QBrush, QColor, QFont, QIcon, QPainter, QPainterPath, QPen, QPolygonF
+from PySide6.QtCore import QFileInfo, QPointF, QRectF, Qt
+from PySide6.QtGui import QBrush, QColor, QFont, QIcon, QPainter, QPainterPath, QPalette, QPen, QPixmap, QPolygonF
+from PySide6.QtWidgets import QFileIconProvider, QProxyStyle, QStyle
 
 # ── Design Tokens ────────────────────────────────────────────
 
@@ -50,7 +53,7 @@ TEXT_DISABLED = "#A0A0A0"
 RADIUS = 8
 RADIUS_SM = 6
 TITLEBAR_HEIGHT = 32
-RESIZE_BORDER = 6
+RESIZE_BORDER = 8
 
 FONT_FAMILY = "Microsoft YaHei UI"
 FONT_SIZE_PT = 9
@@ -96,6 +99,36 @@ def app_icon() -> QIcon:
     return _APP_ICON_CACHE
 
 
+def build_light_palette() -> QPalette:
+    """Return an explicit light QPalette so OS dark-mode / windows11 defaults never bleed in."""
+    pal = QPalette()
+    pal.setColor(QPalette.Window, QColor(BG_SURFACE))
+    pal.setColor(QPalette.WindowText, QColor(TEXT_PRIMARY))
+    pal.setColor(QPalette.Base, QColor(BG_CARD))
+    pal.setColor(QPalette.AlternateBase, QColor(BG_SUBTLE))
+    pal.setColor(QPalette.ToolTipBase, QColor(BG_CARD))
+    pal.setColor(QPalette.ToolTipText, QColor(TEXT_PRIMARY))
+    pal.setColor(QPalette.Text, QColor(TEXT_PRIMARY))
+    pal.setColor(QPalette.Button, QColor(BG_CARD))
+    pal.setColor(QPalette.ButtonText, QColor(TEXT_PRIMARY))
+    pal.setColor(QPalette.Highlight, QColor(ACCENT))
+    pal.setColor(QPalette.HighlightedText, QColor("#FFFFFF"))
+    pal.setColor(QPalette.PlaceholderText, QColor(TEXT_MUTED))
+    pal.setColor(QPalette.Disabled, QPalette.WindowText, QColor(TEXT_DISABLED))
+    pal.setColor(QPalette.Disabled, QPalette.Text, QColor(TEXT_DISABLED))
+    pal.setColor(QPalette.Disabled, QPalette.ButtonText, QColor(TEXT_DISABLED))
+    return pal
+
+
+class CompactToolTipStyle(QProxyStyle):
+    """Remove Windows 11 style's oversized native QToolTip frame margin."""
+
+    def pixelMetric(self, metric, option=None, widget=None):
+        if metric == QStyle.PM_ToolTipLabelFrameWidth:
+            return 0
+        return super().pixelMetric(metric, option, widget)
+
+
 def build_app_stylesheet() -> str:
     """Return global QSS matching the unified surface + white card visual system."""
     return f"""
@@ -107,14 +140,20 @@ def build_app_stylesheet() -> str:
     QWidget {{
         color: {TEXT_PRIMARY};
     }}
+    QLabel {{
+        background-color: transparent;
+    }}
     QToolTip {{
         background-color: {BG_CARD};
         color: {TEXT_PRIMARY};
         border: 1px solid {BORDER_COLOR};
-        border-radius: {RADIUS}px;
-        padding: 5px 8px;
+        border-radius: 0px;
+        padding: 3px 6px;
+        margin: 0px;
         font-family: "{FONT_FAMILY}";
-        font-size: 8.8pt;
+        font-size: 9pt;
+        font-weight: 400;
+        font-style: normal;
     }}
     QLineEdit {{
         background-color: {BG_CARD};
@@ -236,39 +275,51 @@ def build_app_stylesheet() -> str:
     }}
     QScrollBar:vertical {{
         background: transparent;
-        width: 8px;
-        margin: 3px 2px 3px 2px;
+        border: none;
+        width: 6px;
+        margin: 4px 1px 4px 1px;
     }}
     QScrollBar::handle:vertical {{
-        background: rgba(96, 102, 112, 0.36);
-        border-radius: 3px;
-        min-height: 24px;
+        background: #C6CBD3;
+        border: none;
+        border-radius: 2px;
+        min-height: 18px;
     }}
-    QScrollBar::handle:vertical:hover {{
-        background: rgba(96, 102, 112, 0.60);
+    QScrollBar::handle:vertical:hover,
+    QScrollBar::handle:vertical:pressed {{
+        background: #ACB2BC;
     }}
     QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical,
     QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{
         background: transparent;
+        border: none;
         height: 0px;
     }}
     QScrollBar:horizontal {{
         background: transparent;
-        height: 8px;
-        margin: 2px 3px 2px 3px;
+        border: none;
+        height: 6px;
+        margin: 1px 4px 1px 4px;
     }}
     QScrollBar::handle:horizontal {{
-        background: rgba(96, 102, 112, 0.36);
-        border-radius: 3px;
-        min-width: 24px;
+        background: #C6CBD3;
+        border: none;
+        border-radius: 2px;
+        min-width: 18px;
     }}
-    QScrollBar::handle:horizontal:hover {{
-        background: rgba(96, 102, 112, 0.60);
+    QScrollBar::handle:horizontal:hover,
+    QScrollBar::handle:horizontal:pressed {{
+        background: #ACB2BC;
     }}
     QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal,
     QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{
         background: transparent;
+        border: none;
         width: 0px;
+    }}
+    QAbstractScrollArea::corner {{
+        background: transparent;
+        border: none;
     }}
     """
 
@@ -343,6 +394,20 @@ def draw_vector_icon(
         painter.drawLine(QPointF(box.left() + r * 0.35, cy + r * 0.48), QPointF(box.right() - r * 0.35, cy + r * 0.48))
         if name == "log_off":
             painter.drawLine(QPointF(box.left() - 1.0, box.bottom() + 0.5), QPointF(box.right() + 1.0, box.top() - 0.5))
+
+    elif name in ("queue_on", "queue_off"):
+        # Clean playlist / queue icon (3 lines + small play triangle on bottom-right)
+        painter.drawLine(QPointF(cx - r * 0.85, cy - r * 0.58), QPointF(cx + r * 0.85, cy - r * 0.58))
+        painter.drawLine(QPointF(cx - r * 0.85, cy - r * 0.05), QPointF(cx + r * 0.85, cy - r * 0.05))
+        painter.drawLine(QPointF(cx - r * 0.85, cy + r * 0.48), QPointF(cx + r * 0.05, cy + r * 0.48))
+        tri = QPainterPath()
+        tri.moveTo(cx + r * 0.32, cy + r * 0.20)
+        tri.lineTo(cx + r * 0.88, cy + r * 0.50)
+        tri.lineTo(cx + r * 0.32, cy + r * 0.80)
+        tri.closeSubpath()
+        painter.fillPath(tri, color)
+        if name == "queue_off":
+            painter.drawLine(QPointF(cx - r * 0.95, cy + r * 0.85), QPointF(cx + r * 0.95, cy - r * 0.85))
 
     elif name == "settings_gear":
         # Clean minimalist gear (outer ring + 6 teeth + inner hole)
@@ -484,4 +549,92 @@ def draw_vector_icon(
         painter.drawLine(QPointF(cx, cy + r * 0.60), QPointF(cx, cy + r * 0.92))
         painter.drawLine(QPointF(cx - r * 0.35, cy + r * 0.92), QPointF(cx + r * 0.35, cy + r * 0.92))
 
+    elif name == "player":
+        frame = QRectF(cx - r * 0.95, cy - r * 0.72, r * 1.90, r * 1.44)
+        painter.drawRoundedRect(frame, 2.2, 2.2)
+        tri = QPolygonF([
+            QPointF(cx - r * 0.28, cy - r * 0.38),
+            QPointF(cx + r * 0.42, cy),
+            QPointF(cx - r * 0.28, cy + r * 0.38),
+        ])
+        painter.setBrush(QBrush(color))
+        painter.setPen(Qt.NoPen)
+        painter.drawPolygon(tri)
+
     painter.restore()
+
+
+def make_vector_icon(
+    name: str,
+    size: int = 16,
+    color: str = TEXT_BUTTON,
+    pen_width: float = 1.45,
+) -> QIcon:
+    """Render a crisp HiDPI QIcon from draw_vector_icon."""
+    scale = 2
+    pm = QPixmap(size * scale, size * scale)
+    pm.fill(Qt.transparent)
+    pm.setDevicePixelRatio(float(scale))
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing, True)
+    draw_vector_icon(p, name, QRectF(0.0, 0.0, float(size), float(size)), QColor(color), pen_width=pen_width)
+    p.end()
+    return QIcon(pm)
+
+
+_ICON_PROVIDER: QFileIconProvider | None = None
+
+
+def resolve_player_icon(player_path: str, icon_path: str = "", *, size: int = 32) -> QIcon:
+    """Resolve a player icon from custom icon_path, executable native icon, or vector fallback."""
+    global _ICON_PROVIDER
+    if _ICON_PROVIDER is None:
+        _ICON_PROVIDER = QFileIconProvider()
+
+    custom = (icon_path or "").strip()
+    if custom and os.path.exists(custom):
+        ext = os.path.splitext(custom)[1].lower()
+        if ext in (".exe", ".dll", ".lnk"):
+            ic = _ICON_PROVIDER.icon(QFileInfo(custom))
+        else:
+            ic = QIcon(custom)
+        if not ic.isNull():
+            return ic
+
+    resolved = (player_path or "").strip()
+    if resolved and not os.path.exists(resolved):
+        found = shutil.which(resolved)
+        if found:
+            resolved = found
+    if resolved and os.path.exists(resolved):
+        ic = _ICON_PROVIDER.icon(QFileInfo(resolved))
+        if not ic.isNull():
+            return ic
+
+    return make_vector_icon("player", size=size, color=TEXT_BUTTON)
+
+
+def wrap_url_lines(url: str, *, width: int = 56, max_lines: int = 5) -> str:
+    """Wrap a long URL into multiple fixed-width lines and cap excessive height."""
+    s = (url or "").strip()
+    if not s or len(s) <= width:
+        return s
+    max_chars = width * max(1, max_lines)
+    if len(s) > max_chars:
+        tail_len = max(12, width // 2)
+        head_len = max(1, max_chars - tail_len - 1)
+        s = s[:head_len] + "…" + s[-tail_len:]
+    return "\n".join(s[i : i + width] for i in range(0, len(s), width))
+
+
+def format_tooltip_urls(text: str, *, width: int = 56, max_lines: int = 5) -> str:
+    """Wrap any overly long URL lines inside a tooltip string (idempotent)."""
+    if not text:
+        return text
+    out_lines: list[str] = []
+    for line in text.splitlines():
+        if len(line) > width and "://" in line:
+            out_lines.append(wrap_url_lines(line, width=width, max_lines=max_lines))
+        else:
+            out_lines.append(line)
+    return "\n".join(out_lines)
