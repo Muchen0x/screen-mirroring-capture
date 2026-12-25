@@ -228,17 +228,19 @@ class TestLogPanelAndStreamList(unittest.TestCase):
             player_names=["PotPlayer"],
             ipc_mode="append-play",
         )
-        # Queue tab has 2 items (+ 1 trailing stretch)
-        self.assertEqual(sl._rows_lay.count() - 1, 2)
+        # Queue tab has 2 items in virtualized model
+        self.assertEqual(sl.visible_count(), 2)
+        self.assertEqual(sl._model.rowCount(), 2)
+        self.assertEqual(sl._stack.currentIndex(), 1)
         sl._tabs.set_current("history")
         sl._on_tab_changed("history")
-        self.assertEqual(sl._rows_lay.count() - 1, 2)
+        self.assertEqual(sl.visible_count(), 2)
         sl._search.setText("movie")
         # 150ms debounce timer is armed; trigger rebuild directly to verify filtering
         self.assertTrue(sl._search_timer.isActive())
         sl._search_timer.stop()
         sl._rebuild_rows()
-        self.assertEqual(sl._rows_lay.count() - 1, 1)
+        self.assertEqual(sl.visible_count(), 1)
         sl.deleteLater()
 
 
@@ -944,18 +946,22 @@ class TestPhaseBPolishAndResilience(unittest.TestCase):
             player_names=[],
             ipc_mode="append-play",
         )
-        rows_before = list(sl._row_widgets)
-        self.assertEqual(len(rows_before), 2)
-        self.assertTrue(rows_before[0]._selected)
-        self.assertFalse(rows_before[1]._selected)
+        from screen_mirroring_capture.ui.stream_list import SELECTED_ROLE
 
-        # In-place selection switch must NOT recreate row widgets
+        self.assertEqual(sl._model.rowCount(), 2)
+        self.assertTrue(sl._model.data(sl._model.index(0), SELECTED_ROLE))
+        self.assertFalse(sl._model.data(sl._model.index(1), SELECTED_ROLE))
+
+        # In-place selection switch must NOT reset the virtualized model
+        resets: list[bool] = []
+        changes: list[tuple[int, int]] = []
+        sl._model.modelReset.connect(lambda: resets.append(True))
+        sl._model.dataChanged.connect(lambda tl, br, _roles: changes.append((tl.row(), br.row())))
         sl.set_selected_url(dup_url, uid="q:2")
-        self.assertEqual(sl._row_widgets, rows_before)
-        self.assertIs(sl._row_widgets[0], rows_before[0])
-        self.assertIs(sl._row_widgets[1], rows_before[1])
-        self.assertFalse(rows_before[0]._selected)
-        self.assertTrue(rows_before[1]._selected)
+        self.assertEqual(resets, [])
+        self.assertEqual(len(changes), 1)
+        self.assertFalse(sl._model.data(sl._model.index(0), SELECTED_ROLE))
+        self.assertTrue(sl._model.data(sl._model.index(1), SELECTED_ROLE))
         sl.deleteLater()
 
         # Precise delete by uid in MainWindow preserves duplicate URL entry
@@ -1255,7 +1261,7 @@ class TestPhaseBPolishAndResilience(unittest.TestCase):
 
     def test_url_tooltips_wrap_and_cap_long_urls(self) -> None:
         """All URL tooltips wrap long URLs into multiple bounded lines and stay idempotent."""
-        from screen_mirroring_capture.ui.stream_list import _StreamRow
+        from screen_mirroring_capture.ui.stream_list import format_item_tooltip
         from screen_mirroring_capture.ui.theme import format_tooltip_urls, wrap_url_lines
 
         short_url = _test_stream("short.m3u8")
@@ -1270,20 +1276,25 @@ class TestPhaseBPolishAndResilience(unittest.TestCase):
         # Idempotent when passed through global tooltip formatter
         self.assertEqual(format_tooltip_urls(wrapped), wrapped)
 
-        # _StreamRow tooltip wraps URL while preserving remark and time lines
-        row = _StreamRow(
-            {"url": long_url, "remark": "测试备注", "time": "2026-12-25 23:15:00"},
-            uid="u1",
-            is_history=False,
+        # Virtualized StreamListPanel tooltip wraps URL while preserving remark and time lines
+        sl = StreamListPanel()
+        sl.set_data(
+            queue_items=[{"uid": "u1", "url": long_url, "remark": "测试备注", "time": "2026-12-25 23:15:00"}],
+            history_items=[],
+            selected_url="",
+            player_names=[],
+            ipc_mode="append-play",
         )
-        tip_lines = row.toolTip().splitlines()
+        tip = sl._model.data(sl._model.index(0), Qt.ToolTipRole)
+        self.assertEqual(tip, format_item_tooltip(sl._model.item_at(0)))
+        tip_lines = tip.splitlines()
         self.assertEqual(tip_lines[0], "备注：测试备注")
         self.assertEqual(tip_lines[-1], "时间：2026-12-25 23:15:00")
         url_lines = tip_lines[1:-1]
         self.assertGreater(len(url_lines), 1)
         self.assertLessEqual(len(url_lines), 5)
         self.assertTrue(all(len(ln) <= 56 for ln in url_lines))
-        row.deleteLater()
+        sl.deleteLater()
 
     def test_queue_window_magnetic_docking_and_lifecycle(self) -> None:
         """QueueWindow supports PotPlayer-style magnetic docking, detent hysteresis, and MainWindow sync."""
@@ -1780,6 +1791,200 @@ class TestPhaseBPolishAndResilience(unittest.TestCase):
                 self.assertTrue(any(r.get("url") == url for r in saved_hist))
                 fake_proc.terminate.assert_not_called()
                 fake_proc.kill.assert_not_called()
+
+    def test_stream_list_virtualization_1000_history_and_performance(self) -> None:
+        """Virtualized StreamListPanel renders all 1,000 history items with <20ms load+first-frame paint."""
+        import time
+
+        sl = StreamListPanel()
+        sl.resize(440, 320)
+        sl.show()
+        QCoreApplication.processEvents()
+        # Warm up first-time widget/font initialization before measuring 1,000-row refresh
+        sl.grab()
+
+        history = [
+            {
+                "id": i + 1,
+                "url": _test_stream(f"clip_{i:04d}.m3u8?sig={i}"),
+                "remark": f"剧集 {i:04d}" if i % 3 == 0 else "",
+                "time": f"2026-12-25 10:{i % 60:02d}:{i % 60:02d}",
+                "resolution": "1920x1080",
+                "duration": "12:34",
+                "recorded": (i % 10 == 0),
+            }
+            for i in range(1000)
+        ]
+
+        sl._tabs.set_current("history")
+        sl._on_tab_changed("history")
+
+        t0 = time.perf_counter()
+        sl.set_data(
+            queue_items=[],
+            history_items=history,
+            selected_url=history[-1]["url"],
+            selected_uid=f"hist:{history[-1]['id']}",
+            player_names=["PotPlayer"],
+            ipc_mode="append-play",
+        )
+        sl.grab()
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+        # All 1,000 records must be exposed without the legacy 150-row cap
+        self.assertEqual(sl.visible_count(), 1000)
+        self.assertEqual(sl._model.rowCount(), 1000)
+        self.assertEqual(sl._stack.currentIndex(), 1)
+        # First row is newest (reversed history)
+        self.assertEqual(sl._model.item_at(0)["id"], 1000)
+        self.assertEqual(sl._model.item_at(999)["id"], 1)
+        # Load + first-frame paint must stay under 20 ms
+        self.assertLess(elapsed_ms, 20.0, f"1,000-row load+render took {elapsed_ms:.2f} ms (>= 20 ms)")
+
+        # Search filters across all 1,000 records (including items beyond legacy 150 cap)
+        sl._search.setText("clip_0005")
+        sl._search_timer.stop()
+        sl._rebuild_rows()
+        self.assertEqual(sl.visible_count(), 1)
+        self.assertEqual(sl._model.item_at(0)["id"], 6)
+
+        # Unmatched search switches to empty-state hint cleanly
+        sl._search.setText("no_such_stream_xyz")
+        sl._search_timer.stop()
+        sl._rebuild_rows()
+        self.assertEqual(sl.visible_count(), 0)
+        self.assertEqual(sl._stack.currentIndex(), 0)
+        self.assertIn("暂无匹配的捕获历史", sl._empty_label.text())
+
+        sl.close()
+        sl.deleteLater()
+
+    def test_stream_list_virtualized_interactions_and_tooltips(self) -> None:
+        """Virtualized rows emit selection, double-click play, hover actions, context menu, and tooltips."""
+        from PySide6.QtCore import QEvent, QPointF
+        from PySide6.QtGui import QHelpEvent, QMouseEvent
+        from PySide6.QtWidgets import QStyleOptionViewItem
+
+        sl = StreamListPanel()
+        sl.resize(460, 260)
+        sl.show()
+        QCoreApplication.processEvents()
+
+        item_h = {
+            "id": 42,
+            "url": _test_stream("interactive_stream.m3u8?token=" + "x" * 140),
+            "remark": "重点回放",
+            "time": "2026-12-25 22:30:00",
+            "resolution": "1280x720",
+            "duration": "05:20",
+        }
+        sl._tabs.set_current("history")
+        sl._on_tab_changed("history")
+        sl.set_data(
+            queue_items=[],
+            history_items=[item_h],
+            selected_url="",
+            player_names=["PotPlayer"],
+            ipc_mode="append-play",
+        )
+        QCoreApplication.processEvents()
+
+        events: list[tuple] = []
+        sl.itemSelected.connect(lambda it, h: events.append(("selected", it["id"], h)))
+        sl.playItem.connect(lambda it: events.append(("play", it["id"])))
+        sl.copyItem.connect(lambda it: events.append(("copy", it["id"])))
+        sl.recordItem.connect(lambda it: events.append(("record", it["id"])))
+        sl.remarkItem.connect(lambda it, h: events.append(("remark", it["id"], h)))
+        sl.addToQueue.connect(lambda it: events.append(("add_to_queue", it["id"])))
+        sl.deleteItem.connect(lambda it, h: events.append(("delete", it["id"], h)))
+
+        view = sl._list_view
+        idx0 = sl._model.index(0)
+        row_rect = view.visualRect(idx0)
+        self.assertTrue(row_rect.isValid())
+
+        # Left-click row body -> itemSelected
+        body_pt = QPointF(row_rect.left() + 24, row_rect.center().y())
+        ev_press = QMouseEvent(
+            QEvent.MouseButtonPress,
+            body_pt,
+            QPointF(view.viewport().mapToGlobal(body_pt.toPoint())),
+            Qt.LeftButton,
+            Qt.LeftButton,
+            Qt.NoModifier,
+        )
+        view.mousePressEvent(ev_press)
+        self.assertIn(("selected", 42, True), events)
+
+        # Double-click row body -> playItem
+        ev_dbl = QMouseEvent(
+            QEvent.MouseButtonDblClick,
+            body_pt,
+            QPointF(view.viewport().mapToGlobal(body_pt.toPoint())),
+            Qt.LeftButton,
+            Qt.LeftButton,
+            Qt.NoModifier,
+        )
+        view.mouseDoubleClickEvent(ev_dbl)
+        self.assertIn(("play", 42), events)
+
+        # Right-click row -> itemSelected + context menu invoked
+        with mock.patch.object(sl, "_show_context_menu") as mock_menu:
+            ev_rc = QMouseEvent(
+                QEvent.MouseButtonPress,
+                body_pt,
+                QPointF(view.viewport().mapToGlobal(body_pt.toPoint())),
+                Qt.RightButton,
+                Qt.RightButton,
+                Qt.NoModifier,
+            )
+            view.mousePressEvent(ev_rc)
+            mock_menu.assert_called_once()
+            self.assertEqual(mock_menu.call_args[0][0]["id"], 42)
+            self.assertTrue(mock_menu.call_args[0][2])
+
+        # Hover + click every action button on history row
+        action_rects = view._delegate.action_rects(row_rect, True)
+        self.assertEqual([s.key for s, _ in action_rects], ["play", "copy", "record", "remark", "add_to_queue", "delete"])
+        events.clear()
+        for spec, rect in action_rects:
+            pt = QPointF(rect.center())
+            gpt = QPointF(view.viewport().mapToGlobal(rect.center()))
+            view.mouseMoveEvent(QMouseEvent(QEvent.MouseMove, pt, gpt, Qt.NoButton, Qt.NoButton, Qt.NoModifier))
+            self.assertEqual(view.hover_row, 0)
+            self.assertEqual(view.hover_action, spec.key)
+            view.mousePressEvent(QMouseEvent(QEvent.MouseButtonPress, pt, gpt, Qt.LeftButton, Qt.LeftButton, Qt.NoModifier))
+            view.mouseReleaseEvent(QMouseEvent(QEvent.MouseButtonRelease, pt, gpt, Qt.LeftButton, Qt.NoButton, Qt.NoModifier))
+
+        self.assertEqual(
+            events,
+            [
+                ("play", 42),
+                ("copy", 42),
+                ("record", 42),
+                ("remark", 42, True),
+                ("add_to_queue", 42),
+                ("delete", 42, True),
+            ],
+        )
+
+        # Verify action button tooltip vs row tooltip via delegate.helpEvent
+        opt = QStyleOptionViewItem()
+        opt.rect = row_rect
+        first_spec, first_rect = action_rects[0]
+        with mock.patch("screen_mirroring_capture.ui.stream_list.QToolTip.showText") as mock_tip:
+            ev_help_btn = QHelpEvent(QEvent.ToolTip, first_rect.center(), view.viewport().mapToGlobal(first_rect.center()))
+            self.assertTrue(view._delegate.helpEvent(ev_help_btn, view, opt, idx0))
+            self.assertEqual(mock_tip.call_args[0][1], first_spec.tooltip)
+
+            ev_help_row = QHelpEvent(QEvent.ToolTip, body_pt.toPoint(), view.viewport().mapToGlobal(body_pt.toPoint()))
+            self.assertTrue(view._delegate.helpEvent(ev_help_row, view, opt, idx0))
+            row_tip = mock_tip.call_args[0][1]
+            self.assertTrue(row_tip.startswith("备注：重点回放\n"))
+            self.assertTrue(row_tip.endswith("\n时间：2026-12-25 22:30:00"))
+
+        sl.close()
+        sl.deleteLater()
 
 
 if __name__ == "__main__":
