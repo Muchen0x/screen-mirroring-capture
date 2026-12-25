@@ -25,7 +25,7 @@ screen-mirroring-capture 是一个基于 [wechat-finder-dlna](https://github.com
 ### 主要特性
 
 - **多协议支持**：同时支持 DLNA/UPnP、AirPlay 和 Google Cast 三种投屏协议
-- **图形界面**：提供直观的 tkinter GUI，方便操作；窗口缩放时控件自动换行，不会挤掉或遮挡
+- **图形界面**：提供基于 PySide6 的现代化无边框桌面工作台界面（支持磁吸队列窗、自适应缩放与悬浮设置）；仍可通过环境变量 `SMC_FORCE_TK=1` 回退至旧版 tkinter 界面
 - **命令行模式**：支持通过命令行参数进行配置和使用
 - **单实例保护**：重复启动不会多开窗口，而是把已有窗口唤醒到前台，避免争用同一设备名与端口
 - **流信息检测**：自动检测流的编码格式、分辨率、帧率等信息
@@ -50,7 +50,7 @@ screen-mirroring-capture 是一个基于 [wechat-finder-dlna](https://github.com
 
 ### 方式一：下载可执行文件（推荐）
 
-从 [Releases](https://github.com/Muchen0x/screen-mirroring-capture/releases) 页面下载最新版本（当前为 **v1.7.0**）：
+从 [Releases](https://github.com/Muchen0x/screen-mirroring-capture/releases) 页面下载最新版本（当前为 **v1.8.0**）：
 
 | 版本 | 说明 |
 |------|------|
@@ -87,10 +87,10 @@ pip install -e .
 ### 方式四：直接安装依赖
 
 ```bash
-pip install "ifaddr>=0.2.0" "zeroconf>=0.131.0" "protobuf>=4.25.0" "cryptography>=41.0.0" "pycryptodome>=3.23.0" "pywin32>=306"
+pip install "ifaddr>=0.2.0" "zeroconf>=0.131.0" "protobuf>=4.25.0" "cryptography>=41.0.0" "PySide6-Essentials>=6.7.0"
 ```
 
-> `pywin32` 仅 Windows 需要（mpv 命名管道播放）。缺少它时 mpv 会静默退化成「新开一个进程」播放，无法复用已打开的 mpv 窗口。
+> 如需使用旧版 tkinter 界面（`SMC_FORCE_TK=1`）下的 mpv IPC 兼容，可额外安装可选依赖 `pip install -e ".[legacy-tk]"`。开发与打包工具可通过 `pip install -e ".[dev]"` 安装。
 
 ---
 
@@ -233,7 +233,11 @@ screen-mirroring-capture/
 ├── screen_mirroring_capture/
 │   ├── __init__.py         # 核心捕获逻辑
 │   ├── __main__.py         # CLI 入口
-│   ├── gui.py              # tkinter GUI
+│   ├── gui.py              # 轻量 GUI 入口（默认直达 PySide6，SMC_FORCE_TK=1 惰性回退旧版 Tk）
+│   ├── ui/                 # PySide6 桌面工作台界面（主窗、磁吸队列窗、设置浮层、对话框等）
+│   ├── services/           # 无 UI 依赖的业务服务层（播放器、录制器、流探测）
+│   ├── storage.py          # 配置、历史记录、日志与崩溃转储管理
+│   ├── media.py            # ffprobe 流信息解析与 ffmpeg 录制命令构建
 │   ├── airplay.py          # AirPlay 接收器
 │   ├── cast.py             # Google Cast 接收器
 │   ├── ssdp.py             # SSDP 广播
@@ -244,6 +248,9 @@ screen-mirroring-capture/
 │   ├── pairing.py          # HAP 配对
 │   ├── single_instance.py  # GUI 单实例守卫
 │   └── generated/          # Protobuf 生成文件
+├── scripts/
+│   └── generate_version_file.py  # 从 pyproject.toml 自动生成 version.txt
+├── tests/                  # 单元测试套件
 ├── config/                 # 运行时生成：config.json / history.json
 ├── log/                    # 运行时生成：运行日志与 faulthandler 转储
 ├── pyproject.toml          # 项目配置（依赖、入口点）
@@ -280,6 +287,7 @@ screen-mirroring-capture 通过以下方式工作：
 
 完整变更记录见 [Releases](https://github.com/Muchen0x/screen-mirroring-capture/releases) 页面的 Release 说明，按版本给出「修改前 / 修改后」对照。
 
+- **v1.8.0**：全新 PySide6 无边框媒体流工作台界面（磁吸队列窗、自适应缩放、内嵌录制入口）；解耦旧版 tkinter 实现（默认零 Tk 加载，`SMC_FORCE_TK=1` 保留回退）；根治原生文件框 `crash.log` `0x8001010e` 刷屏并支持超限轮转与未捕获异常落盘；修复配置损坏静默覆盖与跨平台打开录制目录；监听就绪回调防端口冲突误闪烁；尾部按块读日志与 mpv IPC 短超时安全回退；版本号统一以 `pyproject.toml` 为单一事实源并接入 GitHub Actions 双平台 CI。
 - **v1.7.0**（2026-11-16）：新增单实例守卫，重复启动会唤醒已有窗口而不再多开；修复连续捕获恒为空、端口非法即失效、AirPlay 音频未接通等 P0 问题；SSDP 通告降频约 150 倍、UPnP 描述 XML 转义、播放器进程回收等稳定性改进；界面改为自动换行，窗口缩放耗时从 371ms 降到 82ms；捕获控制行重排，开始/停止合并为一个按钮；下拉框不再被滚轮改值、点击后不留虚线焦点框；所有子窗口统一应用图标。
 - **v1.6.0**（2026-08-29）：自动播放行为重构；UI 线程改为队列派发，修复全线程冻结；修复 ffplay 统计流导致的日志卡死；录制支持任意 URL 并改进 ffmpeg/ffprobe 探测。
 

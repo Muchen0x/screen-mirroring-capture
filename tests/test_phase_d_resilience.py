@@ -485,5 +485,52 @@ class TestStage14To16Resilience(unittest.TestCase):
         self.assertIn("_get_stream_info failed", joined)
 
 
+class TestVersionFileGenerator(unittest.TestCase):
+    """Tests for scripts/generate_version_file.py single-source-of-truth version sync."""
+
+    def test_generate_and_check_version_file_from_pyproject(self) -> None:
+        import ast
+        import importlib.util
+
+        repo_root = Path(__file__).resolve().parent.parent
+        script_path = repo_root / "scripts" / "generate_version_file.py"
+        spec = importlib.util.spec_from_file_location("generate_version_file", script_path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        # 1) Parsing & rendering against a temp pyproject.toml
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            pyproj = tmp_dir / "pyproject.toml"
+            out_ver = tmp_dir / "version.txt"
+            pyproj.write_text(
+                '[project]\nname = "demo"\nversion = "2.3.4-rc1"\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(mod.read_pyproject_version(pyproj), "2.3.4-rc1")
+            self.assertEqual(mod.parse_version_tuple("2.3.4-rc1"), (2, 3, 4, 0))
+
+            ver, ok = mod.generate_version_file(pyproj, out_ver)
+            self.assertEqual(ver, "2.3.4-rc1")
+            self.assertTrue(ok)
+            rendered = out_ver.read_text(encoding="utf-8")
+            # Must be valid Python syntax for PyInstaller VSVersionInfo evaluation
+            ast.parse(rendered)
+            self.assertIn("filevers=(2,3,4,0)", rendered)
+            self.assertIn("StringStruct(u'FileVersion', u'2.3.4-rc1')", rendered)
+            self.assertIn("StringStruct(u'ProductVersion', u'2.3.4-rc1')", rendered)
+
+            # --check passes when up to date and fails when stale
+            self.assertEqual(mod.main(["--pyproject", str(pyproj), "--output", str(out_ver), "--check"]), 0)
+            out_ver.write_text("stale", encoding="utf-8")
+            self.assertEqual(mod.main(["--pyproject", str(pyproj), "--output", str(out_ver), "--check"]), 1)
+
+        # 2) Repository's own version.txt must stay in sync with pyproject.toml (1.8.0)
+        repo_ver, synced = mod.generate_version_file(check_only=True)
+        self.assertEqual(repo_ver, "1.8.0")
+        self.assertTrue(synced)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,6 +1,6 @@
 [project]
 name = "screen-mirroring-capture"
-version = "1.7.0"
+version = "1.8.0"
 description = "Capture live stream URLs via fake screen casting (DLNA / AirPlay / Chromecast)"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -11,11 +11,6 @@ dependencies = [
     "protobuf>=4.25.0",
     "cryptography>=41.0.0",
     "PySide6-Essentials>=6.7.0",
-]
-
-[project.optional-dependencies]
-legacy-tk = [
-    "pywin32>=306; sys_platform == 'win32'",
 ]
 authors = [{ name = "Muchen" }]
 keywords = [
@@ -38,6 +33,15 @@ classifiers = [
     "Topic :: System :: Networking",
 ]
 
+[project.optional-dependencies]
+legacy-tk = [
+    "pywin32>=306; sys_platform == 'win32'",
+]
+dev = [
+    "ruff>=0.8.0",
+    "pyinstaller>=6.10.0",
+]
+
 [project.urls]
 Homepage = "https://github.com/Muchen0x/screen-mirroring-capture"
 Repository = "https://github.com/Muchen0x/screen-mirroring-capture"
@@ -46,6 +50,20 @@ Issues = "https://github.com/Muchen0x/screen-mirroring-capture/issues"
 [project.scripts]
 screen-mirroring-capture = "screen_mirroring_capture.__main__:main"
 screen-mirroring-capture-gui = "screen_mirroring_capture.gui:run"
+
+[tool.ruff]
+target-version = "py310"
+line-length = 120
+exclude = [
+    "screen_mirroring_capture/generated",
+    "build",
+    "dist",
+    "venv",
+]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I"]
+ignore = ["E501"]
 
 [build-system]
 requires = ["hatchling"]

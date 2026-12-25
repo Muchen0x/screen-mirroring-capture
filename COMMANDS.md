@@ -5,7 +5,7 @@
 | 命令 | 作用 |
 |---|---|
 | `python -m screen_mirroring_capture` | 命令行模式，启动所有协议捕获投屏 URL，打印到 stdout |
-| `python -m screen_mirroring_capture --gui` | 启动 tkinter 图形界面 |
+| `python -m screen_mirroring_capture --gui` | 启动 PySide6 图形界面（设置 `SMC_FORCE_TK=1` 可回退旧版 tkinter） |
 | `screen-mirroring-capture` | pip 安装后的 CLI 入口，同上 |
 | `screen-mirroring-capture-gui` | pip 安装后的 GUI 入口，直接启动图形界面 |
 
@@ -35,8 +35,8 @@
 
 | 命令 | 作用 | 输出 |
 |---|---|---|
-| `venv\Scripts\python.exe -m PyInstaller --onefile --noconsole --name ScreenMirroringCapture --icon=assets\icon.ico --add-data "assets\icon.ico;assets" --version-file version.txt --hidden-import screen_mirroring_capture.gui run.py` | 构建单文件 exe | `dist\ScreenMirroringCapture.exe`，约 18.5MB |
-| 同上，去掉 `--onefile` | 构建目录 exe | `dist\ScreenMirroringCapture\`（含 `_internal\`），约 4.1MB + 依赖 |
+| `venv\Scripts\python.exe scripts\generate_version_file.py` | 从 `pyproject.toml` 同步生成 Windows `version.txt`（支持 `--check` 校验） | `version.txt` |
+| `venv\Scripts\python.exe -m PyInstaller --noconfirm ScreenMirroringCapture.spec` | 使用 spec 构建瘦身后的 PySide6 单文件 exe | `dist\ScreenMirroringCapture.exe` |
 | `Compress-Archive -Path dist\ScreenMirroringCapture -DestinationPath dist\ScreenMirroringCapture-<版本>-OneDir.zip -Force` | 打包 OneDir 目录为 zip | `dist\ScreenMirroringCapture-<版本>-OneDir.zip` |
 
 ## 辅助脚本
