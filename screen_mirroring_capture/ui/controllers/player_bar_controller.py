@@ -1,0 +1,442 @@
+"""PlayerBarController: player icon bar, drag-reorder, launch/IPC, and stream recording."""
+
+from __future__ import annotations
+
+import logging
+import os
+from pathlib import Path
+import sys
+from typing import TYPE_CHECKING
+
+from PySide6.QtCore import QPoint, QPointF, QSize, Qt, QTimer
+from PySide6.QtGui import QAction, QCursor, QIcon
+from PySide6.QtWidgets import QApplication, QMenu, QToolTip
+
+from ...media import _make_playlist_item
+from ...storage import (
+    IPC_MODE_QUEUE,
+    _find_tool,
+    _get_player_icon,
+    _get_player_manual_protocol,
+    _get_player_path,
+    _get_player_protocol,
+    _load_history,
+    _save_config,
+    _save_history,
+)
+from ..dialogs import RecordDialog, show_notice
+from ..theme import (
+    ACCENT,
+    ERROR,
+    SUCCESS,
+    TEXT_BUTTON,
+    TEXT_PRIMARY,
+    WARNING,
+    make_vector_icon,
+    resolve_player_icon,
+)
+from ..widgets.buttons import RoundButton
+from ..widgets.flow import AddPlayerButton, PlayerIconButton
+
+if TYPE_CHECKING:
+    from ..main_window import MainWindow
+
+log = logging.getLogger(__name__)
+
+
+def _mw():
+    return sys.modules["screen_mirroring_capture.ui.main_window"]
+
+
+class PlayerBarController:
+    """Coordinates player buttons, drag-reordering, playback/IPC dispatch, and FFmpeg recording."""
+
+    def __init__(self, window: MainWindow) -> None:
+        self._w = window
+
+    def resolve_player_icon(self, player_entry) -> QIcon:
+        w = self._w
+        raw_path = _get_player_path(player_entry).strip()
+        icon_path = _get_player_icon(player_entry).strip()
+        key = (raw_path, icon_path)
+        if key in w._player_icon_cache:
+            return w._player_icon_cache[key]
+        icon = resolve_player_icon(raw_path, icon_path, size=32)
+        w._player_icon_cache[key] = icon
+        return icon
+
+    def refresh_player_buttons(self) -> None:
+        w = self._w
+        w._drag_player_btn = None
+        w._drag_initial_order = []
+        while w._players_layout.count():
+            child = w._players_layout.takeAt(0)
+            widget = child.widget()
+            if widget is not None:
+                widget.deleteLater()
+
+        players = w._config.get("players", {})
+        auto_target = w._effective_auto_play_player()
+
+        container = w._players_area.content_widget
+        for name, entry in players.items():
+            is_auto = name == auto_target
+            btn = PlayerIconButton(
+                self.resolve_player_icon(entry),
+                size=34,
+                active=is_auto,
+                player_name=name,
+                parent=container,
+            )
+            tip = (
+                f"{name}（自动播放已开启）\n左键播放 · 长按拖动排序 · 右键取消自动播放/编辑/删除"
+                if is_auto
+                else f"{name}\n左键播放 · 长按拖动排序 · 右键设为自动播放/编辑/删除"
+            )
+            btn.setToolTip(tip)
+            btn.clicked.connect(lambda _=False, n=name: self.on_player_btn_click(n))
+            btn.rightClicked.connect(lambda pos, n=name: self.show_player_context_menu(n, pos))
+            btn.dragStarted.connect(w._on_player_drag_started)
+            btn.dragMoved.connect(w._on_player_drag_moved)
+            btn.dragFinished.connect(w._on_player_drag_finished)
+            w._players_layout.addWidget(btn)
+            btn.show()
+
+        if players:
+            btn_add_icon = AddPlayerButton(size=34, parent=container)
+            btn_add_icon.setToolTip("添加播放器")
+            btn_add_icon.setProperty("always_enabled", True)
+            btn_add_icon.clicked.connect(w._add_player_inline)
+            w._players_layout.addWidget(btn_add_icon)
+            btn_add_icon.show()
+        else:
+            btn_add = RoundButton("+ 添加播放器", variant="subtle", height=26, parent=container)
+            btn_add.setIcon(make_vector_icon("player", size=14, color=TEXT_BUTTON))
+            btn_add.setIconSize(QSize(14, 14))
+            btn_add.setProperty("always_enabled", True)
+            btn_add.clicked.connect(w._add_player_inline)
+            w._players_layout.addWidget(btn_add)
+            btn_add.show()
+
+        w._players_area.sync_height()
+        QTimer.singleShot(0, w._players_area.sync_height)
+        w._sync_hero_state()
+
+    def current_player_button_names(self) -> list[str]:
+        w = self._w
+        names: list[str] = []
+        for i in range(w._players_layout.count()):
+            widget = w._players_layout.itemAt(i).widget()
+            if isinstance(widget, PlayerIconButton) and widget.player_name:
+                names.append(widget.player_name)
+        return names
+
+    def on_player_drag_started(self, btn: PlayerIconButton, _global_pos: QPointF) -> None:
+        w = self._w
+        w._drag_player_btn = btn
+        w._drag_initial_order = self.current_player_button_names()
+
+    def on_player_drag_moved(self, btn: PlayerIconButton, global_pos: QPointF) -> None:
+        w = self._w
+        if btn is not w._drag_player_btn:
+            return
+        btns = [
+            widget
+            for i in range(w._players_layout.count())
+            if isinstance(widget := w._players_layout.itemAt(i).widget(), PlayerIconButton)
+        ]
+        if btn not in btns or len(btns) < 2:
+            return
+
+        # Auto-scroll vertically if dragging near top/bottom edge with >2 rows
+        vbar = w._players_area.verticalScrollBar()
+        if vbar is not None and vbar.maximum() > 0:
+            vp_pos = w._players_area.viewport().mapFromGlobal(global_pos.toPoint())
+            vp_h = w._players_area.viewport().height()
+            if vp_pos.y() < 12:
+                vbar.setValue(vbar.value() - 10)
+            elif vp_pos.y() > vp_h - 12:
+                vbar.setValue(vbar.value() + 10)
+
+        cur_idx = btns.index(btn)
+        local_pos = w._players_area.content_widget.mapFromGlobal(global_pos.toPoint())
+        lx, ly = local_pos.x(), local_pos.y()
+        min_cy = min(item.geometry().center().y() for item in btns)
+        max_cy = max(item.geometry().center().y() for item in btns)
+        clamped_y = max(min_cy, min(max_cy, ly))
+
+        target_idx = 0
+        for item in btns:
+            if item is btn:
+                continue
+            g = item.geometry()
+            if g.bottom() + 2 < clamped_y:
+                target_idx += 1
+            elif g.top() - 3 <= clamped_y <= g.bottom() + 2 and g.center().x() < lx:
+                target_idx += 1
+
+        if target_idx != cur_idx:
+            w._players_layout.moveWidget(btn, target_idx)
+            w._players_area.sync_height()
+
+    def on_player_drag_finished(self, btn: PlayerIconButton, _global_pos: QPointF) -> None:
+        w = self._w
+        if btn is not w._drag_player_btn:
+            return
+        w._drag_player_btn = None
+        new_order = self.current_player_button_names()
+        initial_order = w._drag_initial_order
+        w._drag_initial_order = []
+        if not new_order or new_order == initial_order:
+            return
+        players = w._config.get("players", {})
+        ordered = {k: players[k] for k in new_order if k in players}
+        for k, v in players.items():
+            if k not in ordered:
+                ordered[k] = v
+        w._config["players"] = ordered
+        _save_config(w._config)
+        w._capture_ctrl.refresh_stream_list()
+        w._toast.show_message("已保存播放器顺序")
+
+    def show_player_context_menu(self, player_name: str, global_pos: QPointF) -> None:
+        w = self._w
+        players = w._config.get("players", {})
+        if player_name not in players:
+            return
+        menu = QMenu(w)
+        act_edit = menu.addAction("编辑播放器…")
+        is_auto_target = w._effective_auto_play_player() == player_name
+        act_auto = menu.addAction("取消自动播放" if is_auto_target else "设为自动播放目标")
+        menu.addSeparator()
+        act_del = menu.addAction("删除播放器")
+
+        chosen = menu.exec(global_pos.toPoint())
+        if chosen is act_edit:
+            w._edit_player_inline(player_name)
+        elif chosen is act_auto:
+            w._set_auto_play_player("" if is_auto_target else player_name)
+        elif chosen is act_del:
+            w._delete_player_inline(player_name)
+
+    def add_player_inline(self) -> None:
+        w = self._w
+        dlg_cls = _mw()._PlayerEditDialog
+        dlg = dlg_cls("添加播放器", parent=w)
+        if dlg.exec() == dlg_cls.Accepted and dlg.result_data:
+            name, path, ap, mp, icon_path = dlg.result_data
+            entry = {"path": path, "protocol": ap, "manual_protocol": mp}
+            if icon_path:
+                entry["icon"] = icon_path
+            players = w._config.setdefault("players", {})
+            players[name] = entry
+            _save_config(w._config)
+            self.on_players_changed()
+            w._toast.show_message(f"已添加播放器：{name}")
+
+    def edit_player_inline(self, old_name: str) -> None:
+        w = self._w
+        players = w._config.setdefault("players", {})
+        if old_name not in players:
+            return
+        entry = players[old_name]
+        dlg_cls = _mw()._PlayerEditDialog
+        dlg = dlg_cls(
+            "编辑播放器",
+            name=old_name,
+            path=_get_player_path(entry),
+            auto_proto=_get_player_protocol(entry),
+            manual_proto=_get_player_manual_protocol(entry),
+            icon_path=_get_player_icon(entry),
+            parent=w,
+        )
+        if dlg.exec() == dlg_cls.Accepted and dlg.result_data:
+            new_name, path, ap, mp, icon_path = dlg.result_data
+            updated = {"path": path, "protocol": ap, "manual_protocol": mp}
+            if icon_path:
+                updated["icon"] = icon_path
+            new_dict = {}
+            for k, v in players.items():
+                if k == old_name:
+                    new_dict[new_name] = updated
+                elif k != new_name:
+                    new_dict[k] = v
+            players.clear()
+            players.update(new_dict)
+            if w._config.get("auto_play_player") == old_name:
+                w._config["auto_play_player"] = new_name
+            _save_config(w._config)
+            self.on_players_changed()
+            w._toast.show_message(f"已更新播放器：{new_name}")
+
+    def delete_player_inline(self, player_name: str) -> None:
+        w = self._w
+        players = w._config.setdefault("players", {})
+        if player_name not in players:
+            return
+        if not _mw().ask_yes_no(w, "删除播放器", f"确定要删除播放器「{player_name}」吗？", danger=True):
+            return
+        players.pop(player_name, None)
+        if w._config.get("auto_play_player") == player_name:
+            w._config["auto_play_player"] = ""
+            w._config["auto_play"] = False
+        _save_config(w._config)
+        self.on_players_changed()
+        w._toast.show_message(f"已删除播放器：{player_name}")
+
+    def on_players_changed(self) -> None:
+        w = self._w
+        w._player_icon_cache.clear()
+        w._refresh_player_buttons()
+        w._capture_ctrl.refresh_stream_list()
+
+    def on_player_btn_click(self, player_name: str) -> None:
+        w = self._w
+        if not w._player_service.allow_manual_click(w._config):
+            return
+        url = w._current_url or (w._playlist_urls[0]["url"] if w._playlist_urls else "")
+        if not url:
+            return
+        if not self.launch_player(player_name, url, manual=True):
+            show_notice(w, "启动失败", f"未能启动播放器 {player_name}，请检查路径配置", kind="error")
+
+    def try_auto_play(self, url: str) -> None:
+        w = self._w
+        if not w._player_service.allow_auto_play(url):
+            return
+        player = w._effective_auto_play_player()
+        if player:
+            self.launch_player(player, url, manual=False)
+
+    def launch_player(self, player_name: str, url: str, *, manual: bool) -> bool:
+        w = self._w
+        if not (w._config.get("auto_dedupe", False) and any(i["url"] == url for i in w._playlist_urls)):
+            self.append_to_playlist(url)
+            w._capture_ctrl.refresh_stream_list()
+        return w._player_service.launch(
+            w._config,
+            player_name,
+            url,
+            w._playlist_urls,
+            manual=manual,
+        )
+
+    def play_single_url(self, player_name: str, url: str) -> bool:
+        w = self._w
+        ok, reason = w._player_service.play_single(w._config, player_name, url)
+        if not ok and reason == "executable_not_found":
+            show_notice(w, "提示", f"未找到播放器 {player_name}，请检查路径")
+        return ok
+
+    def on_mpv_exited(self, gen: int) -> None:
+        w = self._w
+        w._player_service.on_mpv_exited(gen)
+
+    def stop_player(self) -> None:
+        w = self._w
+        w._player_service.stop_all()
+
+    def append_to_playlist(self, url: str, remark: str = "") -> dict | None:
+        w = self._w
+        if not url:
+            return None
+        cached = w._stream_info_cache.get(url)
+        item = _make_playlist_item(url, remark=remark, info=cached)
+        w._next_queue_uid += 1
+        item["uid"] = f"q:{w._next_queue_uid}"
+        w._playlist_urls.append(item)
+        return item
+
+    def write_playlist(self) -> None:
+        w = self._w
+        w._player_service.write_playlist(w._playlist_urls)
+
+    def on_record_click(self) -> None:
+        w = self._w
+        if not w._current_url or w._recording:
+            return
+        ffmpeg = _find_tool("ffmpeg")
+        if not ffmpeg:
+            show_notice(w, "未找到 ffmpeg", "录制功能需要 ffmpeg，请将其放入 PATH 或播放器同目录", kind="error")
+            return
+        save_dir = w._config.get("save_dir", "") or str(Path.home() / "Videos")
+        dlg = RecordDialog(w, w._current_url, save_dir, w._stream_duration)
+        if dlg.exec() == RecordDialog.Accepted and dlg.result_tuple:
+            rec_url, output, duration = dlg.result_tuple
+            w._start_recording(rec_url, output, duration, ffmpeg)
+
+    def start_recording(self, url: str, output: str, duration: float | None, ffmpeg: str) -> None:
+        w = self._w
+        w._btn_record.setEnabled(False)
+        w._lbl_stream_info.set_record_enabled(False)
+        w._btn_open_rec_dir.setVisible(False)
+        w._btn_stop_rec.setVisible(True)
+        w._rec_progress.setRange(0, 100 if (duration and duration > 0) else 0)
+        w._rec_progress.setValue(0)
+        w._lbl_rec_info.setStyleSheet(f"color: {TEXT_PRIMARY}; background: transparent;")
+        w._lbl_rec_info.setText(f"正在录制 → {Path(output).name}")
+        w._rec_strip.setVisible(True)
+        w._dock_manager.sync_splitter_top_floor(enforce_sizes=True)
+
+        try:
+            w._recorder_service.start(
+                url,
+                output,
+                duration,
+                ffmpeg,
+                on_progress=lambda text, pct: w._bridge.recordProgress.emit(text, pct),
+                on_finished=lambda ok, msg, out: w._bridge.recordFinished.emit(ok, msg, out),
+                popen_fn=_mw().subprocess.Popen,
+            )
+        except OSError as exc:
+            w._btn_record.setEnabled(bool(w._current_url))
+            w._lbl_stream_info.set_record_enabled(bool(w._current_url))
+            w._rec_strip.setVisible(False)
+            w._dock_manager.sync_splitter_top_floor(enforce_sizes=True)
+            show_notice(w, "录制失败", f"无法创建输出目录：{exc}", kind="error")
+
+    def on_record_progress(self, text: str, pct: int) -> None:
+        w = self._w
+        w._lbl_rec_info.setText(text)
+        if pct >= 0:
+            w._rec_progress.setRange(0, 100)
+            w._rec_progress.setValue(pct)
+
+    def on_record_finished(self, ok: bool, msg: str, _output: str) -> None:
+        w = self._w
+        w._btn_stop_rec.setVisible(False)
+        w._btn_open_rec_dir.setVisible(ok)
+        w._rec_progress.setRange(0, 100)
+        w._rec_progress.setValue(100 if ok else 0)
+        w._lbl_rec_info.setText(msg)
+        w._lbl_rec_info.setStyleSheet(f"color: {SUCCESS if ok else ERROR}; background: transparent;")
+        w._history_records = _load_history()
+        w._capture_ctrl.refresh_stream_list()
+        w._sync_hero_state()
+        w._toast.show_message("录制已完成" if ok else "录制失败")
+
+    def stop_recording(self) -> None:
+        w = self._w
+        if w._recorder_service.stop_async():
+            w._lbl_rec_info.setText("正在停止录制并封装文件…")
+
+    def open_recorded_folder(self) -> None:
+        w = self._w
+        last_path = w._recorder_service.last_output_path
+        if not last_path:
+            return
+        p = Path(last_path)
+        if _mw().sys.platform == "win32":
+            if p.exists():
+                _mw().subprocess.Popen(["explorer", "/select,", str(p)])
+            elif p.parent.is_dir():
+                os.startfile(str(p.parent))  # type: ignore[attr-defined]
+        elif _mw().sys.platform == "darwin":
+            if p.exists():
+                _mw().subprocess.Popen(["open", "-R", str(p)])
+            elif p.parent.is_dir():
+                _mw().subprocess.Popen(["open", str(p.parent)])
+        else:
+            target = p.parent if p.parent.is_dir() else (p if p.is_dir() else None)
+            if target is not None:
+                _mw().subprocess.Popen(["xdg-open", str(target)])

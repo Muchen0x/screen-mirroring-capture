@@ -62,17 +62,14 @@ WMSZ_BOTTOMLEFT = 7
 WMSZ_BOTTOMRIGHT = 8
 
 
-class _WIN32_RECT(ctypes.Structure):
-    _fields_ = [
-        ("left", ctypes.c_long),
-        ("top", ctypes.c_long),
-        ("right", ctypes.c_long),
-        ("bottom", ctypes.c_long),
-    ]
-
-
-class _WIN32_POINT(ctypes.Structure):
-    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+from .win32_compat import (
+    WIN32_POINT as _WIN32_POINT,
+    WIN32_RECT as _WIN32_RECT,
+    get_cursor_pos as _compat_get_cursor_pos,
+    get_window_rect as _compat_get_window_rect,
+    is_key_down as _compat_is_key_down,
+    set_window_pos as _compat_set_window_pos,
+)
 
 
 class DockEdge(str, Enum):
@@ -102,9 +99,9 @@ def _win32_get_window_rect(hwnd: int) -> QRect | None:
     if sys.platform != "win32" or not hwnd:
         return None
     try:
-        rc = _WIN32_RECT()
-        if ctypes.windll.user32.GetWindowRect(ctypes.c_void_p(hwnd), ctypes.byref(rc)):
-            return _from_ltrb(rc.left, rc.top, rc.right, rc.bottom)
+        rc = _compat_get_window_rect(hwnd)
+        if rc is not None:
+            return _from_ltrb(*rc)
     except Exception:
         pass
     return None
@@ -122,17 +119,7 @@ def _win32_set_window_pos(
     if sys.platform != "win32" or not hwnd:
         return False
     try:
-        return bool(
-            ctypes.windll.user32.SetWindowPos(
-                ctypes.c_void_p(hwnd),
-                ctypes.c_void_p(insert_after),
-                ctypes.c_int(x),
-                ctypes.c_int(y),
-                ctypes.c_int(w),
-                ctypes.c_int(h),
-                ctypes.c_uint(flags),
-            )
-        )
+        return _compat_set_window_pos(hwnd, insert_after, x, y, w, h, flags)
     except Exception:
         return False
 
@@ -153,15 +140,13 @@ def _is_alt_pressed() -> bool:
     if sys.platform != "win32":
         return False
     try:
-        return bool(ctypes.windll.user32.GetAsyncKeyState(_VK_MENU) & 0x8000)
+        return _compat_is_key_down(_VK_MENU)
     except Exception:
         return False
 
 
 def _get_cursor_pos_phys() -> tuple[int, int]:
-    pt = _WIN32_POINT()
-    ctypes.windll.user32.GetCursorPos(ctypes.byref(pt))
-    return int(pt.x), int(pt.y)
+    return _compat_get_cursor_pos()
 
 
 def apply_axis_detent(

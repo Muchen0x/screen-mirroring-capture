@@ -24,7 +24,6 @@ from screen_mirroring_capture.single_instance import EXIT_ALREADY_RUNNING
 from screen_mirroring_capture.ui.controls import (
     LogBadgeBar,
     ProtocolChip,
-    RunNoteLabel,
     SegmentedToggle,
     StartButton,
     ToggleSwitch,
@@ -1093,24 +1092,6 @@ class TestPhaseBPolishAndResilience(unittest.TestCase):
                 dlg._on_duration_resolved(99.0, "01:39", token_before)
                 dlg.deleteLater()
 
-    def test_phase_b_run_note_label_pauses_timer_when_hidden(self) -> None:
-        lbl = RunNoteLabel()
-        lbl.setFixedWidth(80)
-        lbl.set_status("这是一段非常非常长用于触发跑马灯滚动的状态提示文本内容")
-        lbl.show()
-        QCoreApplication.processEvents()
-        self.assertTrue(lbl._timer.isActive())
-
-        lbl.hide()
-        QCoreApplication.processEvents()
-        self.assertFalse(lbl._timer.isActive())
-
-        lbl.show()
-        QCoreApplication.processEvents()
-        self.assertTrue(lbl._timer.isActive())
-        lbl.close()
-        lbl.deleteLater()
-
     def test_start_button_right_click_toggles_continuous_and_paints_modes(self) -> None:
         """Right-clicking StartButton toggles continuous capture and updates visual state & tooltip."""
         from PySide6.QtCore import QPointF, Qt
@@ -1985,6 +1966,104 @@ class TestPhaseBPolishAndResilience(unittest.TestCase):
 
         sl.close()
         sl.deleteLater()
+
+
+class TestStage26UiRefactor(unittest.TestCase):
+    """Stage 2.6: win32_compat isolation, dead-code removal, widgets/ & controllers/ split."""
+
+    def test_win32_compat_uses_isolated_windll_and_safe_guards(self):
+        import ast
+        import ctypes
+        from pathlib import Path
+        from screen_mirroring_capture.ui import win32_compat
+
+        # UI modules must not access global ctypes.windll in executable code
+        ui_dir = Path(win32_compat.__file__).resolve().parent
+        for py_file in ui_dir.rglob("*.py"):
+            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Attribute) and node.attr == "windll":
+                    self.fail(
+                        f"Global ctypes.windll access found at {py_file.name}:{node.lineno}; "
+                        "use ui/win32_compat.py instead"
+                    )
+
+        if sys.platform == "win32":
+            self.assertIsNotNone(win32_compat._user32)
+            self.assertIsNotNone(win32_compat._gdi32)
+            self.assertIsNot(win32_compat._user32, ctypes.windll.user32)
+            self.assertIsNot(win32_compat._gdi32, ctypes.windll.gdi32)
+            if win32_compat._dwmapi is not None:
+                self.assertIsNot(win32_compat._dwmapi, ctypes.windll.dwmapi)
+
+        # Safe fallback on invalid hwnd=0
+        self.assertIsNone(win32_compat.get_window_rect(0))
+        self.assertFalse(win32_compat.set_window_pos(0, 0, 0, 0, 10, 10, 0))
+        self.assertFalse(win32_compat.set_window_rgn(0, None))
+        self.assertFalse(win32_compat.delete_gdi_object(0))
+        self.assertFalse(win32_compat.dwm_set_window_attribute_int(0, 33, 2))
+        self.assertIsNone(win32_compat.get_monitor_info_for_window(0))
+        self.assertFalse(win32_compat.is_window_zoomed(0))
+        self.assertEqual(win32_compat.get_window_long_ptr(0, -16), 0)
+        self.assertEqual(win32_compat.set_window_long_ptr(0, -16, 0), 0)
+
+    def test_controls_reexports_widgets_and_removes_dead_symbols(self):
+        from screen_mirroring_capture.ui import controls, widgets
+        from screen_mirroring_capture.ui.main_window import MainWindow
+
+        # Dead widgets and dead methods must be removed
+        for dead in ("ContinuousSegment", "ModeChip", "RunNoteLabel"):
+            self.assertFalse(hasattr(controls, dead), f"{dead} should be removed from ui.controls")
+            self.assertFalse(hasattr(widgets, dead), f"{dead} should be removed from ui.widgets")
+        self.assertFalse(hasattr(MainWindow, "_edit_ports_dialog"))
+
+        # Active widgets remain identical across ui.controls and ui.widgets
+        for name in (
+            "StartButton",
+            "IconButton",
+            "RoundButton",
+            "ProtocolChip",
+            "ToggleSwitch",
+            "PlayerIconButton",
+            "AddPlayerButton",
+            "FlowLayout",
+            "PlayerFlowArea",
+            "WheelSelector",
+            "CardFrame",
+            "SegmentedToggle",
+            "LogBadgeBar",
+            "SeamSplitter",
+            "ToastOverlay",
+            "OverlayScrollBar",
+            "install_overlay_scrollbar",
+            "StreamInfoBar",
+        ):
+            self.assertIs(getattr(controls, name), getattr(widgets, name))
+
+    def test_main_window_wires_controllers_cleanly(self):
+        from screen_mirroring_capture.ui.controllers import (
+            CaptureController,
+            DockManager,
+            PlayerBarController,
+        )
+        from screen_mirroring_capture.ui.main_window import MainWindow
+
+        win = MainWindow()
+        try:
+            self.assertIsInstance(win._dock_manager, DockManager)
+            self.assertIsInstance(win._capture_ctrl, CaptureController)
+            self.assertIsInstance(win._player_bar_ctrl, PlayerBarController)
+            self.assertIs(win._dock_manager._w, win)
+            self.assertIs(win._capture_ctrl._w, win)
+            self.assertIs(win._player_bar_ctrl._w, win)
+            # Property & controller delegation check
+            self.assertIn(win._popup_panel_kind, ("queue", "log"))
+            self.assertFalse(win.is_queue_window_visible)
+            self.assertIsInstance(win._player_bar_ctrl.current_player_button_names(), list)
+        finally:
+            win.close()
+            win.deleteLater()
+            QCoreApplication.processEvents()
 
 
 if __name__ == "__main__":

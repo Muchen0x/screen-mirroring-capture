@@ -68,43 +68,23 @@ _HTBOTTOMLEFT = 16
 _HTBOTTOMRIGHT = 17
 
 
-class _WIN32_POINT(ctypes.Structure):
-    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
-
-
-class _WIN32_RECT(ctypes.Structure):
-    _fields_ = [
-        ("left", ctypes.c_long),
-        ("top", ctypes.c_long),
-        ("right", ctypes.c_long),
-        ("bottom", ctypes.c_long),
-    ]
-
-
-class _WIN32_NCCALCSIZE_PARAMS(ctypes.Structure):
-    _fields_ = [
-        ("rgrc", _WIN32_RECT * 3),
-        ("lppos", ctypes.c_void_p),
-    ]
-
-
-class _WIN32_MINMAXINFO(ctypes.Structure):
-    _fields_ = [
-        ("ptReserved", _WIN32_POINT),
-        ("ptMaxSize", _WIN32_POINT),
-        ("ptMaxPosition", _WIN32_POINT),
-        ("ptMinTrackSize", _WIN32_POINT),
-        ("ptMaxTrackSize", _WIN32_POINT),
-    ]
-
-
-class _WIN32_MONITORINFO(ctypes.Structure):
-    _fields_ = [
-        ("cbSize", ctypes.c_uint),
-        ("rcMonitor", _WIN32_RECT),
-        ("rcWork", _WIN32_RECT),
-        ("dwFlags", ctypes.c_uint),
-    ]
+from .win32_compat import (
+    WIN32_MINMAXINFO as _WIN32_MINMAXINFO,
+    WIN32_MONITORINFO as _WIN32_MONITORINFO,
+    WIN32_NCCALCSIZE_PARAMS as _WIN32_NCCALCSIZE_PARAMS,
+    WIN32_POINT as _WIN32_POINT,
+    WIN32_RECT as _WIN32_RECT,
+    create_round_rect_rgn,
+    delete_gdi_object,
+    dwm_set_window_attribute_int,
+    get_monitor_info_for_window,
+    get_window_long_ptr,
+    get_window_rect,
+    is_window_zoomed,
+    set_window_long_ptr,
+    set_window_pos,
+    set_window_rgn,
+)
 
 
 def _compute_maximized_minmax(
@@ -125,13 +105,10 @@ def apply_dwm_round_corners(widget: QWidget, *, rounded: bool = True) -> None:
         hwnd = int(widget.winId())
         if not hwnd:
             return
-        dwmapi = ctypes.windll.dwmapi
-        pref = ctypes.c_int(_DWMWCP_ROUND if rounded else _DWMWCP_DONOTROUND)
-        dwmapi.DwmSetWindowAttribute(
-            ctypes.c_void_p(hwnd),
+        dwm_set_window_attribute_int(
+            hwnd,
             _DWMWA_WINDOW_CORNER_PREFERENCE,
-            ctypes.byref(pref),
-            ctypes.sizeof(pref),
+            _DWMWCP_ROUND if rounded else _DWMWCP_DONOTROUND,
         )
     except Exception:
         pass
@@ -145,19 +122,11 @@ def disable_dwm_frame_and_rounding(widget: QWidget) -> None:
         hwnd = int(widget.winId())
         if not hwnd:
             return
-        hwnd_p = ctypes.c_void_p(hwnd)
-        dwmapi = ctypes.windll.dwmapi
-        policy = ctypes.c_int(_DWMNCRP_DISABLED)
-        dwmapi.DwmSetWindowAttribute(
-            hwnd_p, _DWMWA_NCRENDERING_POLICY, ctypes.byref(policy), ctypes.sizeof(policy)
-        )
-        no_round = ctypes.c_int(_DWMWCP_DONOTROUND)
-        dwmapi.DwmSetWindowAttribute(
-            hwnd_p, _DWMWA_WINDOW_CORNER_PREFERENCE, ctypes.byref(no_round), ctypes.sizeof(no_round)
-        )
-        ctypes.windll.user32.SetWindowPos(
-            hwnd_p,
-            ctypes.c_void_p(0),
+        dwm_set_window_attribute_int(hwnd, _DWMWA_NCRENDERING_POLICY, _DWMNCRP_DISABLED)
+        dwm_set_window_attribute_int(hwnd, _DWMWA_WINDOW_CORNER_PREFERENCE, _DWMWCP_DONOTROUND)
+        set_window_pos(
+            hwnd,
+            0,
             0,
             0,
             0,
@@ -176,20 +145,16 @@ def apply_rounded_window_region(widget: QWidget, *, radius: int = RADIUS, rounde
         hwnd = int(widget.winId())
         if not hwnd:
             return
-        user32 = ctypes.windll.user32
-        gdi32 = ctypes.windll.gdi32
-        user32.SetWindowRgn.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_bool]
-        user32.SetWindowRgn.restype = ctypes.c_int
         if not rounded:
             if getattr(widget, "_last_rgn_key", None) != (hwnd, 0, 0, False):
                 widget._last_rgn_key = (hwnd, 0, 0, False)
-                user32.SetWindowRgn(ctypes.c_void_p(hwnd), None, True)
+                set_window_rgn(hwnd, None, True)
             return
-        rc = _WIN32_RECT()
-        if not user32.GetWindowRect(ctypes.c_void_p(hwnd), ctypes.byref(rc)):
+        rc = get_window_rect(hwnd)
+        if rc is None:
             return
-        w_px = rc.right - rc.left
-        h_px = rc.bottom - rc.top
+        w_px = rc[2] - rc[0]
+        h_px = rc[3] - rc[1]
         if w_px <= 0 or h_px <= 0:
             return
         dpr = max(1.0, float(widget.devicePixelRatioF()))
@@ -197,15 +162,11 @@ def apply_rounded_window_region(widget: QWidget, *, radius: int = RADIUS, rounde
         key = (hwnd, w_px, h_px, diam)
         if getattr(widget, "_last_rgn_key", None) == key:
             return
-        gdi32.CreateRoundRectRgn.argtypes = [
-            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int
-        ]
-        gdi32.CreateRoundRectRgn.restype = ctypes.c_void_p
-        rgn = gdi32.CreateRoundRectRgn(0, 0, w_px + 1, h_px + 1, diam, diam)
+        rgn = create_round_rect_rgn(0, 0, w_px + 1, h_px + 1, diam, diam)
         if rgn:
             widget._last_rgn_key = key
-            if not user32.SetWindowRgn(ctypes.c_void_p(hwnd), rgn, True):
-                gdi32.DeleteObject(ctypes.c_void_p(rgn))
+            if not set_window_rgn(hwnd, rgn, True):
+                delete_gdi_object(rgn)
     except Exception:
         pass
 
@@ -422,19 +383,12 @@ def _win32_getminmaxinfo(widget: QWidget, msg_ptr) -> tuple[bool, int]:
         if msg.message != _WM_GETMINMAXINFO:
             return False, 0
 
-        user32 = ctypes.windll.user32
-        hmon = user32.MonitorFromWindow(msg.hWnd, _MONITOR_DEFAULTTONEAREST)
-        if not hmon:
+        mon_info = get_monitor_info_for_window(int(msg.hWnd))
+        if mon_info is None:
             return False, 0
-        mi = _WIN32_MONITORINFO()
-        mi.cbSize = ctypes.sizeof(_WIN32_MONITORINFO)
-        if not user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
-            return False, 0
+        rc_mon, rc_wrk = mon_info
 
-        pos_x, pos_y, max_w, max_h = _compute_maximized_minmax(
-            (mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right, mi.rcMonitor.bottom),
-            (mi.rcWork.left, mi.rcWork.top, mi.rcWork.right, mi.rcWork.bottom),
-        )
+        pos_x, pos_y, max_w, max_h = _compute_maximized_minmax(rc_mon, rc_wrk)
         mmi = _WIN32_MINMAXINFO.from_address(msg.lParam)
         mmi.ptMaxPosition.x = pos_x
         mmi.ptMaxPosition.y = pos_y
@@ -466,19 +420,12 @@ def _apply_win32_resizable_style(widget: QWidget) -> None:
         hwnd = int(widget.winId())
         if not hwnd:
             return
-        user32 = ctypes.windll.user32
-        get_long = getattr(user32, "GetWindowLongPtrW", user32.GetWindowLongW)
-        set_long = getattr(user32, "SetWindowLongPtrW", user32.SetWindowLongW)
-        get_long.argtypes = [ctypes.c_void_p, ctypes.c_int]
-        get_long.restype = ctypes.c_ssize_t
-        set_long.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_ssize_t]
-        set_long.restype = ctypes.c_ssize_t
-        style = get_long(hwnd, _GWL_STYLE)
+        style = get_window_long_ptr(hwnd, _GWL_STYLE)
         if not (style & _WS_THICKFRAME):
-            set_long(hwnd, _GWL_STYLE, style | _WS_THICKFRAME)
-            user32.SetWindowPos(
-                ctypes.c_void_p(hwnd),
-                None,
+            set_window_long_ptr(hwnd, _GWL_STYLE, style | _WS_THICKFRAME)
+            set_window_pos(
+                hwnd,
+                0,
                 0,
                 0,
                 0,
@@ -500,19 +447,17 @@ def _win32_nccalcsize(msg_ptr) -> tuple[bool, int]:
         if msg.message != _WM_NCCALCSIZE:
             return False, 0
         if msg.wParam:
-            user32 = ctypes.windll.user32
-            if user32.IsZoomed(msg.hWnd):
-                hmon = user32.MonitorFromWindow(msg.hWnd, _MONITOR_DEFAULTTONEAREST)
-                if hmon:
-                    mi = _WIN32_MONITORINFO()
-                    mi.cbSize = ctypes.sizeof(_WIN32_MONITORINFO)
-                    if user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
-                        params = _WIN32_NCCALCSIZE_PARAMS.from_address(msg.lParam)
-                        rc = params.rgrc[0]
-                        rc.left = max(rc.left, mi.rcWork.left)
-                        rc.top = max(rc.top, mi.rcWork.top)
-                        rc.right = min(rc.right, mi.rcWork.right)
-                        rc.bottom = min(rc.bottom, mi.rcWork.bottom)
+            hwnd = int(msg.hWnd)
+            if is_window_zoomed(hwnd):
+                mon_info = get_monitor_info_for_window(hwnd)
+                if mon_info is not None:
+                    _rc_mon, rc_wrk = mon_info
+                    params = _WIN32_NCCALCSIZE_PARAMS.from_address(msg.lParam)
+                    rc = params.rgrc[0]
+                    rc.left = max(rc.left, rc_wrk[0])
+                    rc.top = max(rc.top, rc_wrk[1])
+                    rc.right = min(rc.right, rc_wrk[2])
+                    rc.bottom = min(rc.bottom, rc_wrk[3])
             return True, 0
     except Exception:
         pass
@@ -535,14 +480,14 @@ def _win32_nchittest(widget: QWidget, msg_ptr, titlebar: TitleBar | None, resiza
         gx = ctypes.c_short(lp & 0xFFFF).value
         gy = ctypes.c_short((lp >> 16) & 0xFFFF).value
 
-        win_rect = _WIN32_RECT()
-        if not ctypes.windll.user32.GetWindowRect(ctypes.c_void_p(int(msg.hWnd)), ctypes.byref(win_rect)):
+        win_rc = get_window_rect(int(msg.hWnd))
+        if win_rc is None:
             return False, 0
 
-        rx = gx - win_rect.left
-        ry = gy - win_rect.top
-        rw = win_rect.right - win_rect.left
-        rh = win_rect.bottom - win_rect.top
+        rx = gx - win_rc[0]
+        ry = gy - win_rc[1]
+        rw = win_rc[2] - win_rc[0]
+        rh = win_rc[3] - win_rc[1]
         dpr = widget.devicePixelRatioF() or 1.0
         b_px = max(4, int(round(RESIZE_BORDER * dpr)))
 
