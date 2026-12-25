@@ -122,10 +122,11 @@ class AirPlayHandler(BaseHTTPRequestHandler):
         self._hap = HapSession(ltsk=self._ltsk)
         self._is_encrypted = False
 
-    def parse_request(self):
-        self._rtsp = bool(self.raw_requestline and b"RTSP/" in self.raw_requestline)
+    def parse_request(self) -> bool:
+        raw_line: bytes = getattr(self, "raw_requestline", b"")
+        self._rtsp = bool(raw_line and b"RTSP/" in raw_line)
         if self._rtsp:
-            self.raw_requestline = self.raw_requestline.replace(
+            self.raw_requestline = raw_line.replace(
                 b"RTSP/1.0", b"HTTP/1.1"
             )
         ok = super().parse_request()

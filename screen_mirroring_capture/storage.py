@@ -134,20 +134,19 @@ def _parse_port(raw: object) -> int | None:
 
 
 def _find_player_executable(path_or_cmd: str | dict) -> str | None:
-    if isinstance(path_or_cmd, dict):
-        path_or_cmd = path_or_cmd.get("path", "")
-    if not path_or_cmd:
+    raw_path = str(path_or_cmd.get("path", "") or "") if isinstance(path_or_cmd, dict) else path_or_cmd
+    if not raw_path:
         log.debug("_find_player_executable: empty input")
         return None
-    p = Path(path_or_cmd)
+    p = Path(raw_path)
     if p.is_absolute() and p.exists():
         log.debug("_find_player_executable: found at absolute path %s", p)
         return str(p)
-    found = shutil.which(path_or_cmd)
+    found = shutil.which(raw_path)
     if found:
         log.debug("_find_player_executable: found via PATH → %s", found)
         return found
-    if "vlc" in path_or_cmd.lower():
+    if "vlc" in raw_path.lower():
         common = [
             Path("C:/Program Files/VideoLAN/VLC/vlc.exe"),
             Path("C:/Program Files (x86)/VideoLAN/VLC/vlc.exe"),
@@ -158,7 +157,7 @@ def _find_player_executable(path_or_cmd: str | dict) -> str | None:
                 log.debug("_find_player_executable: found VLC at fallback %s", fp)
                 return str(fp)
         log.debug("_find_player_executable: VLC fallback paths all missing")
-    elif "mpv" in path_or_cmd.lower():
+    elif "mpv" in raw_path.lower():
         common = [
             Path("C:/mpv/mpv.exe"),
             Path.home() / "scoop/apps/mpv/current/mpv.exe",
@@ -169,7 +168,7 @@ def _find_player_executable(path_or_cmd: str | dict) -> str | None:
                 return str(fp)
         log.debug("_find_player_executable: mpv fallback paths all missing")
     else:
-        log.debug("_find_player_executable: %s not found anywhere", path_or_cmd)
+        log.debug("_find_player_executable: %s not found anywhere", raw_path)
     return None
 
 

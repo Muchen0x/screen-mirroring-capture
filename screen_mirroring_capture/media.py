@@ -54,12 +54,15 @@ _FORMAT_OPTIONS = [
 
 def _log_stderr(proc: subprocess.Popen, prefix: str = "") -> None:
     _MAX_LINE = 4000
+    stderr = proc.stderr
+    if stderr is None:
+        return
 
-    def _reader():
+    def _reader() -> None:
         buf = b""
         while True:
             try:
-                chunk = proc.stderr.read(4096)
+                chunk = stderr.read(4096)
             except Exception:
                 return
             if not chunk:

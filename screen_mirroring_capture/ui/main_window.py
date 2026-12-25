@@ -152,6 +152,7 @@ class _WorkerBridge(QObject):
     streamInfoReady = Signal(str, dict, int)   # (url, info_dict, probe_seq)
     recordProgress = Signal(str, int)          # (status_text, pct 0..100 or -1)
     recordFinished = Signal(bool, str, str)    # (ok, message, output_path)
+    recordQueueStarted = Signal(object)        # RecordTask
     mpvExited = Signal(int)                    # generation
     networkHealthEvent = Signal(object)        # NetworkChangeEvent
     activateRequested = Signal()
@@ -249,6 +250,7 @@ class MainWindow(FramelessWindow):
         self._bridge.streamInfoReady.connect(self._on_stream_info_ready)
         self._bridge.recordProgress.connect(self._on_record_progress)
         self._bridge.recordFinished.connect(self._on_record_finished)
+        self._bridge.recordQueueStarted.connect(self._player_bar_ctrl.on_record_queue_started)
         self._bridge.mpvExited.connect(self._player_bar_ctrl.on_mpv_exited)
         self._bridge.networkHealthEvent.connect(self._capture_ctrl.on_network_health_event)
         self._bridge.activateRequested.connect(self._bring_to_front)

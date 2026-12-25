@@ -13,6 +13,7 @@ from PySide6.QtGui import QAction, QCursor, QIcon
 from PySide6.QtWidgets import QApplication, QMenu, QToolTip
 
 from ...media import _make_playlist_item
+from ...services.recorder_service import DEFAULT_RECORD_TEMPLATE, RecordTask
 from ...storage import (
     IPC_MODE_QUEUE,
     _find_tool,
@@ -353,30 +354,85 @@ class PlayerBarController:
 
     def on_record_click(self) -> None:
         w = self._w
-        if not w._current_url or w._recording:
+        if not w._current_url:
             return
         ffmpeg = _find_tool("ffmpeg")
         if not ffmpeg:
             show_notice(w, "未找到 ffmpeg", "录制功能需要 ffmpeg，请将其放入 PATH 或播放器同目录", kind="error")
             return
         save_dir = w._config.get("save_dir", "") or str(Path.home() / "Videos")
-        dlg = RecordDialog(w, w._current_url, save_dir, w._stream_duration)
+        tpl = str(w._config.get("record_filename_template", "") or DEFAULT_RECORD_TEMPLATE)
+        cached_info = w._stream_info_cache.get(w._current_url) or {}
+        resolution = str(cached_info.get("resolution", "") or "")
+        proto = "hls" if ".m3u8" in w._current_url.lower() else (
+            "flv" if ".flv" in w._current_url.lower() else "http"
+        )
+        dlg = RecordDialog(
+            w,
+            w._current_url,
+            save_dir,
+            w._stream_duration,
+            template=tpl,
+            remark=w._current_remark,
+            resolution=resolution,
+            proto=proto,
+            is_recording=w._recording,
+        )
         if dlg.exec() == RecordDialog.Accepted and dlg.result_tuple:
+            if dlg.selected_template and dlg.selected_template != w._config.get("record_filename_template"):
+                w._config["record_filename_template"] = dlg.selected_template
+                _save_config(w._config)
             rec_url, output, duration = dlg.result_tuple
-            w._start_recording(rec_url, output, duration, ffmpeg)
+            if w._recording:
+                task = RecordTask(
+                    url=rec_url,
+                    output=output,
+                    duration=duration,
+                    ffmpeg=ffmpeg,
+                    remark=w._current_remark,
+                )
+                started = w._recorder_service.enqueue(
+                    task,
+                    on_progress=lambda text, pct: w._bridge.recordProgress.emit(text, pct),
+                    on_finished=lambda ok, msg, out: w._bridge.recordFinished.emit(ok, msg, out),
+                    on_next_started=lambda next_task: w._bridge.recordQueueStarted.emit(next_task),
+                    popen_fn=_mw().subprocess.Popen,
+                )
+                if not started:
+                    q_size = w._recorder_service.queue_size
+                    cur_text = w._lbl_rec_info.text()
+                    base_text = cur_text.split("（待录 ")[0].split(" · 待录 ")[0]
+                    if base_text:
+                        w._lbl_rec_info.setText(f"{base_text}（待录 {q_size} 项）")
+                    w._toast.show_message(f"已加入录制队列（待录 {q_size} 项）")
+                else:
+                    self._show_recording_strip(output, duration)
+            else:
+                w._start_recording(rec_url, output, duration, ffmpeg)
 
-    def start_recording(self, url: str, output: str, duration: float | None, ffmpeg: str) -> None:
+    def _show_recording_strip(self, output: str, duration: float | None) -> None:
         w = self._w
-        w._btn_record.setEnabled(False)
-        w._lbl_stream_info.set_record_enabled(False)
+        has_url = bool(w._current_url)
+        w._btn_record.setEnabled(has_url)
+        w._btn_record.setToolTip("加入录制队列（当前录制完成后自动接续）")
+        w._lbl_stream_info.set_record_enabled(has_url)
         w._btn_open_rec_dir.setVisible(False)
         w._btn_stop_rec.setVisible(True)
         w._rec_progress.setRange(0, 100 if (duration and duration > 0) else 0)
         w._rec_progress.setValue(0)
         w._lbl_rec_info.setStyleSheet(f"color: {TEXT_PRIMARY}; background: transparent;")
-        w._lbl_rec_info.setText(f"正在录制 → {Path(output).name}")
+        q_suffix = f"（待录 {w._recorder_service.queue_size} 项）" if w._recorder_service.queue_size > 0 else ""
+        w._lbl_rec_info.setText(f"正在录制 → {Path(output).name}{q_suffix}")
         w._rec_strip.setVisible(True)
         w._dock_manager.sync_splitter_top_floor(enforce_sizes=True)
+
+    def on_record_queue_started(self, task: object) -> None:
+        if isinstance(task, RecordTask):
+            self._show_recording_strip(task.output, task.duration)
+
+    def start_recording(self, url: str, output: str, duration: float | None, ffmpeg: str) -> None:
+        w = self._w
+        self._show_recording_strip(output, duration)
 
         try:
             w._recorder_service.start(
@@ -397,7 +453,8 @@ class PlayerBarController:
 
     def on_record_progress(self, text: str, pct: int) -> None:
         w = self._w
-        w._lbl_rec_info.setText(text)
+        q_size = w._recorder_service.queue_size
+        w._lbl_rec_info.setText(f"{text} · 待录 {q_size} 项" if q_size > 0 else text)
         if pct >= 0:
             w._rec_progress.setRange(0, 100)
             w._rec_progress.setValue(pct)
@@ -417,8 +474,11 @@ class PlayerBarController:
 
     def stop_recording(self) -> None:
         w = self._w
-        if w._recorder_service.stop_async():
-            w._lbl_rec_info.setText("正在停止录制并封装文件…")
+        had_queue = w._recorder_service.queue_size
+        if w._recorder_service.stop_async(clear_queue=True):
+            w._lbl_rec_info.setText(
+                "正在停止录制并清空待录队列…" if had_queue > 0 else "正在停止录制并封装文件…"
+            )
 
     def open_recorded_folder(self) -> None:
         w = self._w

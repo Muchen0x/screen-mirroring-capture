@@ -25,6 +25,7 @@ import os
 import sys
 import tempfile
 import threading
+from typing import IO
 import time
 
 log = logging.getLogger(__name__)
@@ -54,6 +55,8 @@ _u32 = None
 
 def _apis():
     """Load and cache kernel32/user32 with correct 64-bit signatures."""
+    if sys.platform != "win32":  # pragma: no cover - Windows only
+        raise RuntimeError("Win32 APIs are only available on Windows")
     global _k32, _u32
     if _k32 is not None:
         return _k32, _u32
@@ -157,7 +160,7 @@ class SingleInstance:
         del key  # reserved: names are process-wide on purpose
         self._mutex = None
         self._event = None
-        self._lock_file = None
+        self._lock_file: IO[str] | None = None
         self._claimed = False
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -179,6 +182,8 @@ class SingleInstance:
         return self._claimed
 
     def _acquire_windows(self) -> bool:
+        if sys.platform != "win32":  # pragma: no cover - Windows only
+            return True
         import ctypes
 
         k32, _ = _apis()
@@ -199,6 +204,8 @@ class SingleInstance:
         return True
 
     def _acquire_posix(self) -> bool:
+        if sys.platform == "win32":  # pragma: no cover - non-POSIX
+            return True
         try:
             import fcntl
         except ImportError:  # pragma: no cover - non-POSIX

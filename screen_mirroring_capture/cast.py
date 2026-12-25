@@ -35,7 +35,7 @@ from google.protobuf.message import DecodeError
 from zeroconf import ServiceInfo, Zeroconf
 from zeroconf._exceptions import NonUniqueNameException
 
-from .generated.cast_channel_pb2 import CastMessage
+from .generated.cast_channel_pb2 import CastMessage  # type: ignore[attr-defined]
 
 log = logging.getLogger(__name__)
 

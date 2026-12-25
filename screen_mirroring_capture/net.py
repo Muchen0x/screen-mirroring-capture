@@ -53,7 +53,7 @@ def _is_private(ip: str) -> bool:
 
 
 def get_lan_ip() -> str:
-    adapters = ifaddr.get_adapters()
+    adapters = list(ifaddr.get_adapters())
     log.debug("get_lan_ip: 共 %d 个适配器", len(adapters))
     for ad in adapters:
         log.debug("  适配器: name=%s nice=%s", ad.name, getattr(ad, "nice_name", ""))

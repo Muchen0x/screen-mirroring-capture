@@ -27,6 +27,11 @@ from PySide6.QtWidgets import (
 
 from .. import PROTOCOLS
 from ..media import _FORMAT_OPTIONS, _detect_format, _format_duration, _get_duration
+from ..services.recorder_service import (
+    DEFAULT_RECORD_TEMPLATE,
+    RECORD_TEMPLATE_PRESETS,
+    render_record_filename,
+)
 from ..storage import (
     _DEFAULT_PORTS,
     _PROTOCOL_HELP,
@@ -254,20 +259,37 @@ class RecordDialog(FramelessDialog):
         url: str,
         save_dir: str,
         stream_duration: float | None = None,
+        *,
+        template: str = DEFAULT_RECORD_TEMPLATE,
+        remark: str = "",
+        resolution: str = "",
+        proto: str = "",
+        is_recording: bool = False,
     ):
         super().__init__("录制设置", parent, resizable=True)
-        self.resize(450, 560)
+        self.resize(450, 580)
         self._stream_duration = stream_duration
         self._fmt_touched = False
         self._dur_touched = False
         self._dur_token = 0
+        self._created_at = datetime.now()
+        self._remark = remark
+        self._resolution = resolution
+        self._proto = proto
         self._bridge = _DurationBridge(self)
         self._bridge.resolved.connect(self._on_duration_resolved)
         self.result_tuple: tuple[str, str, float | None] | None = None
+        self.selected_template: str = (template or "").strip() or DEFAULT_RECORD_TEMPLATE
 
         default_ext, _ = _detect_format(url)
         self._ext = default_ext
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        initial_name = render_record_filename(
+            self.selected_template,
+            remark=self._remark,
+            resolution=self._resolution,
+            proto=self._proto,
+            now=self._created_at,
+        )
 
         root = QVBoxLayout(self.body_widget)
         root.setContentsMargins(0, 10, 0, 14)
@@ -311,12 +333,24 @@ class RecordDialog(FramelessDialog):
         g1.addWidget(self._dir_edit, 1, 1)
         g1.addWidget(btn_browse, 1, 2)
 
-        g1.addWidget(QLabel("文件名", card1), 2, 0)
-        self._name_edit = QLineEdit(f"recording_{timestamp}", card1)
-        self._name_edit.textChanged.connect(self._update_preview)
-        g1.addWidget(self._name_edit, 2, 1, 1, 2)
+        g1.addWidget(QLabel("命名模板", card1), 2, 0)
+        self._tpl_combo = QComboBox(card1)
+        self._tpl_combo.setEditable(True)
+        for preset in RECORD_TEMPLATE_PRESETS:
+            self._tpl_combo.addItem(preset)
+        self._tpl_combo.setCurrentText(self.selected_template)
+        self._tpl_combo.setToolTip(
+            "可用占位符：{date} {time} {datetime} {remark} {res} {proto}（自动清洗非法字符）"
+        )
+        self._tpl_combo.currentTextChanged.connect(self._on_template_changed)
+        g1.addWidget(self._tpl_combo, 2, 1, 1, 2)
 
-        g1.addWidget(QLabel("输出格式", card1), 3, 0)
+        g1.addWidget(QLabel("文件名", card1), 3, 0)
+        self._name_edit = QLineEdit(initial_name, card1)
+        self._name_edit.textChanged.connect(self._update_preview)
+        g1.addWidget(self._name_edit, 3, 1, 1, 2)
+
+        g1.addWidget(QLabel("输出格式", card1), 4, 0)
         self._fmt_combo = QComboBox(card1)
         for ext, name in _FORMAT_OPTIONS:
             self._fmt_combo.addItem(f"{name} ({ext})", ext)
@@ -325,7 +359,7 @@ class RecordDialog(FramelessDialog):
                 self._fmt_combo.setCurrentIndex(i)
                 break
         self._fmt_combo.currentIndexChanged.connect(self._on_format_changed)
-        g1.addWidget(self._fmt_combo, 3, 1, 1, 2)
+        g1.addWidget(self._fmt_combo, 4, 1, 1, 2)
 
         v.addWidget(card1)
 
@@ -389,7 +423,11 @@ class RecordDialog(FramelessDialog):
         footer.setContentsMargins(14, 0, 14, 0)
         footer.addStretch(1)
         btn_cancel = RoundButton("取消", parent=self.body_widget)
-        btn_start = RoundButton("开始录制", variant="primary", parent=self.body_widget)
+        btn_start = RoundButton(
+            "加入录制队列" if is_recording else "开始录制",
+            variant="primary",
+            parent=self.body_widget,
+        )
         btn_cancel.clicked.connect(self.reject)
         btn_start.clicked.connect(self._confirm)
         footer.addWidget(btn_cancel)
@@ -440,6 +478,18 @@ class RecordDialog(FramelessDialog):
             path = QFileDialog.getExistingDirectory(self, "选择存储目录", self._dir_edit.text().strip())
         if path:
             self._dir_edit.setText(path)
+
+    def _on_template_changed(self, text: str) -> None:
+        tpl = (text or "").strip() or DEFAULT_RECORD_TEMPLATE
+        self.selected_template = tpl
+        rendered = render_record_filename(
+            tpl,
+            remark=self._remark,
+            resolution=self._resolution,
+            proto=self._proto,
+            now=self._created_at,
+        )
+        self._name_edit.setText(rendered)
 
     def _on_format_changed(self, idx: int) -> None:
         self._fmt_touched = True

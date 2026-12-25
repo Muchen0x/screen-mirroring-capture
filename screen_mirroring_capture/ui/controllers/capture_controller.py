@@ -435,9 +435,12 @@ class CaptureController:
     def sync_hero_state(self) -> None:
         w = self._w
         has_url = bool(w._current_url)
-        can_record = has_url and not w._recording
+        can_record = has_url
         w._btn_copy.setEnabled(has_url)
         w._btn_record.setEnabled(can_record)
+        w._btn_record.setToolTip(
+            "加入录制队列（当前录制完成后自动接续）" if w._recording else "录制当前流"
+        )
         w._lbl_stream_info.set_record_enabled(can_record)
         w._meta_row_widget.setVisible(has_url)
 
