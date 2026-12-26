@@ -104,10 +104,14 @@ _VPN_TOKEN_RE = re.compile(
     re.IGNORECASE,
 )
 
-_URL_RE = re.compile(r"https?://[^\s\"'<>\]\)\}]+", re.IGNORECASE)
+_URL_RE = re.compile(r"(?:https?|rtmps?|rtsps?|wss?)://[^\s\"'<>\]\)\}]+", re.IGNORECASE)
 _AUTH_HEADER_RE = re.compile(
     r"(?im)\b(Authorization|Cookie|Set-Cookie|X-Api-Key|X-Auth-Token)\s*:\s*([^\r\n]+)"
 )
+_BEARER_TOKEN_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._\-~+/]+=*")
+_WIN_USER_BSLASH_RE = re.compile(r"(?i)\b([A-Z]:\\Users\\)([^\\/\r\n\"'<>|]+)")
+_WIN_USER_FSLASH_RE = re.compile(r"(?i)\b([A-Z]:/Users/)([^\\/\r\n\"'<>|]+)")
+_POSIX_USER_PATH_RE = re.compile(r"(/(?:Users|home)/)([^\\/\s\"'<>|]+)")
 _TRAILING_PUNCT = ".,;:!?"
 
 
@@ -216,8 +220,26 @@ def redact_url(url: str) -> str:
     return urlunsplit((parts.scheme, netloc, parts.path, new_query, new_fragment))
 
 
+def _redact_user_paths(text: str) -> str:
+    """Mask OS usernames in common home directory paths and the current user's home path."""
+    result = _WIN_USER_BSLASH_RE.sub(r"\1<USER>", text)
+    result = _WIN_USER_FSLASH_RE.sub(r"\1<USER>", result)
+    result = _POSIX_USER_PATH_RE.sub(r"\1<USER>", result)
+    try:
+        home = Path.home()
+        home_str = str(home)
+        if len(home_str) > 3 and home_str in result:
+            result = result.replace(home_str, "<HOME>")
+        home_posix = home.as_posix()
+        if len(home_posix) > 3 and home_posix in result:
+            result = result.replace(home_posix, "<HOME>")
+    except Exception:
+        pass
+    return result
+
+
 def redact_text(text: str) -> str:
-    """Redact sensitive parameters inside all embedded HTTP(S) URLs and auth headers."""
+    """Redact sensitive parameters inside embedded stream URLs, auth headers/tokens, and user paths."""
     if not text or not isinstance(text, str):
         return text
 
@@ -231,6 +253,8 @@ def redact_text(text: str) -> str:
 
     result = _URL_RE.sub(_replace_url, text)
     result = _AUTH_HEADER_RE.sub(lambda m: f"{m.group(1)}: ***", result)
+    result = _BEARER_TOKEN_RE.sub("Bearer ***", result)
+    result = _redact_user_paths(result)
     return result
 
 

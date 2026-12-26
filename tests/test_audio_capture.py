@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import socket
 import tempfile
+import time
 import unittest
 
 from screen_mirroring_capture.audio_capture import AudioCapture
@@ -29,11 +30,36 @@ class TestAudioCapture(unittest.TestCase):
             sender = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             sender.sendto(self._packet(b"\x11\x22\x33\x44"), ("127.0.0.1", cap.port))
             sender.close()
+            deadline = time.monotonic() + 2.0
+            while cap._pkt_count < 1 and time.monotonic() < deadline:
+                time.sleep(0.02)
             n = cap.stop()
             self.assertGreaterEqual(n, 1)
             with open(self.path, "rb") as fh:
                 head = fh.read(2)
             self.assertEqual(head, b"\xff\xf1", "ADTS header missing")
+        finally:
+            cap.close()
+
+    def test_repeated_start_closes_previous_file_handle(self):
+        cap = AudioCapture("127.0.0.1")
+        path2 = os.path.join(self._tmp.name, "out2.aac")
+        try:
+            cap.start(self.path)
+            first_fh = cap._file
+            self.assertIsNotNone(first_fh)
+            assert first_fh is not None
+            self.assertFalse(first_fh.closed)
+
+            cap.start(path2)
+            self.assertTrue(first_fh.closed)
+            second_fh = cap._file
+            self.assertIsNotNone(second_fh)
+            self.assertIsNot(second_fh, first_fh)
+
+            cap.stop()
+            assert second_fh is not None
+            self.assertTrue(second_fh.closed)
         finally:
             cap.close()
 

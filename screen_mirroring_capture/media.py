@@ -95,8 +95,23 @@ def _detect_format(url: str) -> tuple[str, str]:
     return ".mp4", "MP4"
 
 
+def _is_safe_media_url(url: str) -> bool:
+    """Reject empty, option-like ('-...') or control-character URLs before spawning subprocesses."""
+    if not isinstance(url, str):
+        return False
+    cleaned = url.strip()
+    if not cleaned or cleaned.startswith("-"):
+        return False
+    if any(ch in cleaned for ch in ("\r", "\n", "\x00")):
+        return False
+    return True
+
+
 def _get_duration(url: str) -> tuple[float | None, str]:
     """Get duration of a URL using ffprobe."""
+    if not _is_safe_media_url(url):
+        log.debug("ffprobe _get_duration rejected unsafe url: %r", url)
+        return None, "未知"
     try:
         ffprobe = _find_tool("ffprobe")
         if not ffprobe:
@@ -112,6 +127,7 @@ def _get_duration(url: str) -> tuple[float | None, str]:
             "ALL",
             "-extension_picky",
             "0",
+            "-i",
             url,
         ]
         result = subprocess.run(
@@ -185,6 +201,9 @@ def _get_stream_info(url: str) -> dict:
 
     Returns {} on parse failure, or {"error": msg} when ffprobe is unavailable.
     """
+    if not _is_safe_media_url(url):
+        log.debug("ffprobe _get_stream_info rejected unsafe url: %r", url)
+        return {}
     try:
         ffprobe = _find_tool("ffprobe")
         if not ffprobe:
@@ -201,6 +220,7 @@ def _get_stream_info(url: str) -> dict:
             "ALL",
             "-extension_picky",
             "0",
+            "-i",
             url,
         ]
         result = subprocess.run(

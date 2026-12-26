@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-from ..media import _NO_WINDOW, _log_stderr
+from ..media import _NO_WINDOW, _is_safe_media_url, _log_stderr
 from ..storage import (
     _find_player_executable,
     _get_ipc_mode,
@@ -137,6 +137,11 @@ class PlayerService:
 
     # ── Playlist File Management ─────────────────────────────
 
+    @staticmethod
+    def _sanitize_m3u_line(value: str) -> str:
+        """Strip CR/LF/NUL characters so untrusted metadata cannot inject .m3u directives."""
+        return str(value or "").replace("\r", " ").replace("\n", " ").replace("\x00", "").strip()
+
     def write_playlist(self, playlist_urls: list[dict]) -> Path | None:
         if not playlist_urls:
             return self.playlist_path
@@ -146,9 +151,12 @@ class PlayerService:
             self.playlist_path = Path(name)
         lines = ["#EXTM3U"]
         for entry in playlist_urls:
-            title = entry.get("remark") or entry.get("url", "")
+            safe_url = self._sanitize_m3u_line(entry.get("url", ""))
+            if not safe_url:
+                continue
+            title = self._sanitize_m3u_line(entry.get("remark") or safe_url)
             lines.append(f"#EXTINF:-1,{title}")
-            lines.append(entry["url"])
+            lines.append(safe_url)
         try:
             self.playlist_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
         except OSError:
@@ -280,6 +288,9 @@ class PlayerService:
         manual: bool,
     ) -> bool:
         """Launch a player for url/playlist according to configured policy."""
+        if not _is_safe_media_url(url):
+            log.warning("拒绝播放不安全 URL: %r", url)
+            return False
         self.prune_exited_procs()
         plan = self.resolve_launch(config, player_name, manual=manual)
         if plan is None:
@@ -342,6 +353,9 @@ class PlayerService:
 
         Returns (ok, error_reason).
         """
+        if not _is_safe_media_url(url):
+            log.warning("拒绝单次播放不安全 URL: %r", url)
+            return False, "invalid_url"
         self.prune_exited_procs()
         entry = config.get("players", {}).get(player_name)
         if not entry:

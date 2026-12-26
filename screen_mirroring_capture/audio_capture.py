@@ -50,14 +50,20 @@ class AudioCapture:
     ) -> None:
         if self._sock is None:
             raise RuntimeError("AudioCapture is closed")
-        self._shk = shk
-        self._duration = duration
-        self._output_path = output_path
-        self._file = open(output_path, "wb")
-        self._pkt_count = 0
-        self._running = True
-        self._thread = threading.Thread(target=self._loop, daemon=True)
-        self._thread.start()
+        # Ensure repeated start() calls never leak a previous open handle or thread.
+        if self._running or self._file is not None:
+            self.stop()
+        fh = open(output_path, "wb")
+        with self._lock:
+            self._shk = shk
+            self._duration = duration
+            self._output_path = output_path
+            self._file = fh
+            self._pkt_count = 0
+            self._running = True
+            self._thread = threading.Thread(target=self._loop, daemon=True)
+            thread = self._thread
+        thread.start()
         log.debug(
             "AudioCapture: listening on UDP :%d → %s (shk=%s, duration=%s)",
             self.port,

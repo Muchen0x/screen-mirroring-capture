@@ -247,6 +247,77 @@ class TestRedactionAndBundleExport(unittest.TestCase):
                 self.assertIn("auth_key=***", hist_loaded[0]["url"])
                 self.assertIn("sign=***", hist_loaded[0]["url"])
 
+    def test_redact_non_http_streams_bearer_and_user_paths_in_bundle(self) -> None:
+        secrets = [
+            "RTMP_PASS_01",
+            "RTMP_AUTH_02",
+            "RTSP_TOK_03",
+            "WSS_SIG_04",
+            "JWT_BEARER_05",
+            "AliceWinUser",
+            "BobMacUser",
+            "CharlieLinuxUser",
+        ]
+        rtmp_url = _make_url("rtmp", f"u1:{secrets[0]}@live.local.test", "/app/ch1", f"auth_key={secrets[1]}&hd=1")
+        rtsp_url = _make_url("rtsp", "cam.local.test:554", "/stream", f"token={secrets[2]}&fps=30")
+        wss_url = _make_url("wss", "ws.local.test", "/feed", f"sig={secrets[3]}&room=2")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            log_dir = tmp_dir / "logs"
+            log_dir.mkdir()
+            (log_dir / "history.log").write_text(
+                "\n".join(
+                    [
+                        f"12:00:01 [INFO] push {rtmp_url}",
+                        f"12:00:02 [INFO] pull {rtsp_url}",
+                        f"12:00:03 [INFO] ws {wss_url}",
+                        f"12:00:04 [INFO] auth Bearer {secrets[4]} ok",
+                        f"12:00:05 [INFO] path /home/{secrets[7]}/videos/clip.mp4",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            cfg = {
+                "save_dir": rf"C:\Users\{secrets[5]}\Videos",
+                "ffmpeg_dir": f"/Users/{secrets[6]}/bin",
+            }
+            rep = diagnostics.DiagnosticReport(
+                timestamp="2026-12-26 08:00:00",
+                platform="TestOS",
+                python_version="3.10.8",
+                bind_ip="192.168.1.10",
+                items=[
+                    diagnostics.DiagnosticItem(
+                        "tool_ffmpeg",
+                        "ffmpeg 可用性",
+                        "ok",
+                        rf"已检测到 ffmpeg：C:\Users\{secrets[5]}\AppData\Local\ffmpeg.exe",
+                    )
+                ],
+            )
+            out_zip = diagnostics.export_diagnostics_bundle(
+                tmp_dir / "diag_p13.zip",
+                config=cfg,
+                history=[{"id": 1, "url": rtmp_url, "remark": f"Bearer {secrets[4]}"}],
+                log_dir=log_dir,
+                report=rep,
+            )
+            with zipfile.ZipFile(out_zip, "r") as zf:
+                for member in zf.namelist():
+                    content = zf.read(member).decode("utf-8")
+                    for secret in secrets:
+                        self.assertNotIn(secret, content, f"Secret {secret} leaked in {member}")
+                logs_txt = zf.read("recent_logs.txt").decode("utf-8")
+                self.assertIn("hd=1", logs_txt)
+                self.assertIn("fps=30", logs_txt)
+                self.assertIn("Bearer ***", logs_txt)
+                self.assertIn("/home/<USER>/videos/clip.mp4", logs_txt)
+                cfg_txt = zf.read("config.json").decode("utf-8")
+                self.assertIn(r"C:\\Users\\<USER>\\Videos", cfg_txt)
+                self.assertIn("/Users/<USER>/bin", cfg_txt)
+
 
 class TestDiagnosticsCliAndGuiWiring(unittest.TestCase):
     def test_cli_diagnose_and_export_diagnostics(self) -> None:

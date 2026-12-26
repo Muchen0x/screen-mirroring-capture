@@ -270,6 +270,74 @@ class TestPlayerService(unittest.TestCase):
         self.assertFalse(svc.allow_auto_play(u, cooldown=2.0, now=21.0))
         self.assertTrue(svc.allow_auto_play(_stream("other.m3u8"), cooldown=2.0, now=21.0))
 
+    def test_rejects_flag_like_urls_and_sanitizes_m3u_newlines(self) -> None:
+        from screen_mirroring_capture import media as media_mod
+
+        spawned: list[list[str]] = []
+
+        def fake_popen(cmd, **_kwargs):
+            spawned.append(list(cmd))
+            return _FakePlayerProc(exit_code=None)
+
+        svc = PlayerService(
+            popen_fn=fake_popen,
+            find_executable_fn=lambda p: p,
+            log_stderr_fn=lambda _p, _t: None,
+        )
+        cfg = {
+            "players": {"MPV": {"path": r"C:\tools\mpv.exe", "protocol": "direct", "manual_protocol": "direct"}},
+        }
+        unsafe_urls = [
+            "--script=evil.lua",
+            "-vf",
+            f"{_stream('ok.m3u8')}\n#EXTINF:-1,injected",
+            f"{_stream('ok.m3u8')}\x00bad",
+        ]
+        for bad in unsafe_urls:
+            self.assertFalse(svc.launch(cfg, "MPV", bad, [{"url": bad}], manual=True))
+            ok, reason = svc.play_single(cfg, "MPV", bad)
+            self.assertFalse(ok)
+            self.assertEqual(reason, "invalid_url")
+        self.assertEqual(spawned, [])
+
+        # ffprobe must reject unsafe URLs without spawning and pass '-i' before safe URLs.
+        probe_cmds: list[list[str]] = []
+
+        def fake_run(cmd, **_kwargs):
+            probe_cmds.append(list(cmd))
+            return mock.MagicMock(returncode=1, stdout="")
+
+        with (
+            mock.patch.object(media_mod, "_find_tool", return_value="ffprobe"),
+            mock.patch.object(media_mod.subprocess, "run", side_effect=fake_run),
+        ):
+            for bad in unsafe_urls:
+                self.assertEqual(media_mod._get_duration(bad), (None, "未知"))
+                self.assertEqual(media_mod._get_stream_info(bad), {})
+            self.assertEqual(probe_cmds, [])
+
+            good = _stream("live.m3u8")
+            media_mod._get_duration(good)
+            media_mod._get_stream_info(good)
+            self.assertEqual(len(probe_cmds), 2)
+            for cmd in probe_cmds:
+                self.assertEqual(cmd[-2:], ["-i", good])
+
+        # write_playlist must strip CR/LF so line count is strictly 1 + 2 * N.
+        try:
+            items = [
+                {"url": f"{_stream('a.m3u8')}\r\n/etc/passwd", "remark": "标题1\n#EXT-X-KEY:BAD"},
+                {"url": _stream("b.m3u8"), "remark": "正常\r\n备注"},
+            ]
+            pl = svc.write_playlist(items)
+            self.assertIsNotNone(pl)
+            assert pl is not None
+            lines = pl.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 1 + 2 * len(items))
+            self.assertEqual(lines[0], "#EXTM3U")
+        finally:
+            svc.cleanup_playlist()
+
 
 class TestRecorderService(unittest.TestCase):
     """Tests for RecorderService progress parsing, async graceful stop, and error propagation."""
