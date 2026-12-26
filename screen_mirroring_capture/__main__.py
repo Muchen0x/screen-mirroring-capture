@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 
 from screen_mirroring_capture import PROTOCOLS, capture
-from screen_mirroring_capture.media import _build_record_cmd
+from screen_mirroring_capture.media import _build_record_cmd, _is_safe_media_url
 from screen_mirroring_capture.storage import _find_tool
 
 
@@ -191,6 +191,10 @@ def _graceful_stop_ffmpeg(proc: subprocess.Popen, *, grace_timeout: float = 5.0)
 
 
 def _record(url: str, output: str, duration: str | None) -> None:
+    if not _is_safe_media_url(url):
+        print(f"Error: unsafe stream URL rejected: {url!r}", file=sys.stderr)
+        sys.exit(1)
+
     ffmpeg = _find_tool("ffmpeg") or shutil.which("ffmpeg")
     if not ffmpeg:
         print("Error: ffmpeg not found in PATH", file=sys.stderr)

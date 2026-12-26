@@ -411,6 +411,181 @@ class TestRecorderService(unittest.TestCase):
         self.assertTrue(killed.wait(timeout=3.0))
         self.assertTrue(proc.terminated)
 
+    def test_start_rejects_unsafe_url_without_spawning(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_file = Path(tmp) / "unsafe.mp4"
+            spawned = False
+
+            def fake_popen(*_a, **_kw):
+                nonlocal spawned
+                spawned = True
+                raise AssertionError("popen_fn must not be called for unsafe URL")
+
+            svc = RecorderService()
+            for bad in ("", "   ", "-f lavfi", "live/a.m3u8\n-y", "live/a.m3u8\x00"):
+                with self.assertRaises(ValueError, msg=f"expected ValueError for {bad!r}"):
+                    svc.start(
+                        bad,
+                        str(out_file),
+                        None,
+                        "ffmpeg",
+                        on_progress=lambda _t, _p: None,
+                        on_finished=lambda _ok, _m, _o: None,
+                        popen_fn=fake_popen,
+                    )
+            self.assertFalse(spawned)
+            self.assertFalse(svc.is_recording)
+            self.assertIsNone(svc.proc)
+
+    def test_stop_async_during_popen_window_stops_proc_immediately(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_file = Path(tmp) / "race_async.mp4"
+            popen_entered = threading.Event()
+            popen_release = threading.Event()
+            finished = threading.Event()
+            stopped_via_stdin = threading.Event()
+
+            class RaceProc:
+                def __init__(self) -> None:
+                    self.stderr = io.StringIO("")
+                    self._exited = False
+                    self.stdin_writes: list[str] = []
+                    self.stdin = self
+
+                def write(self, data: str) -> int:
+                    self.stdin_writes.append(data)
+                    if "q" in data:
+                        self._exited = True
+                        stopped_via_stdin.set()
+                    return len(data)
+
+                def flush(self) -> None:
+                    pass
+
+                def close(self) -> None:
+                    pass
+
+                def poll(self):
+                    return 255 if self._exited else None
+
+                def wait(self, timeout=None) -> int:
+                    stopped_via_stdin.wait(timeout=timeout or 2.0)
+                    return 255
+
+                def terminate(self) -> None:
+                    self._exited = True
+                    stopped_via_stdin.set()
+
+                def kill(self) -> None:
+                    self._exited = True
+                    stopped_via_stdin.set()
+
+            proc_holder: list[RaceProc] = []
+
+            def blocking_popen(*_a, **_kw):
+                popen_entered.set()
+                popen_release.wait(timeout=3.0)
+                p = RaceProc()
+                proc_holder.append(p)
+                return p
+
+            svc = RecorderService()
+            svc.start(
+                _stream("race_async.m3u8"),
+                str(out_file),
+                None,
+                "ffmpeg",
+                on_progress=lambda _t, _p: None,
+                on_finished=lambda _ok, _m, _o: finished.set(),
+                popen_fn=blocking_popen,
+            )
+            self.assertTrue(popen_entered.wait(timeout=2.0))
+            # While popen_fn is still blocked (self._proc is None), stop_async must still succeed
+            self.assertTrue(svc.stop_async(grace_timeout=0.5, clear_queue=True))
+            popen_release.set()
+
+            self.assertTrue(finished.wait(timeout=3.0))
+            self.assertEqual(len(proc_holder), 1)
+            self.assertIn("q\n", proc_holder[0].stdin_writes)
+            self.assertFalse(svc.is_recording)
+            self.assertIsNone(svc.proc)
+
+    def test_stop_and_wait_during_popen_window_joins_worker_and_stops_proc(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_file = Path(tmp) / "race_sync.mp4"
+            popen_entered = threading.Event()
+            popen_release = threading.Event()
+            stopped_via_stdin = threading.Event()
+
+            class RaceProc:
+                def __init__(self) -> None:
+                    self.stderr = io.StringIO("")
+                    self._exited = False
+                    self.stdin_writes: list[str] = []
+                    self.stdin = self
+
+                def write(self, data: str) -> int:
+                    self.stdin_writes.append(data)
+                    if "q" in data:
+                        self._exited = True
+                        stopped_via_stdin.set()
+                    return len(data)
+
+                def flush(self) -> None:
+                    pass
+
+                def close(self) -> None:
+                    pass
+
+                def poll(self):
+                    return 255 if self._exited else None
+
+                def wait(self, timeout=None) -> int:
+                    stopped_via_stdin.wait(timeout=timeout or 2.0)
+                    return 255
+
+                def terminate(self) -> None:
+                    self._exited = True
+                    stopped_via_stdin.set()
+
+                def kill(self) -> None:
+                    self._exited = True
+                    stopped_via_stdin.set()
+
+            proc_holder: list[RaceProc] = []
+
+            def blocking_popen(*_a, **_kw):
+                popen_entered.set()
+                popen_release.wait(timeout=3.0)
+                p = RaceProc()
+                proc_holder.append(p)
+                return p
+
+            svc = RecorderService()
+            svc.start(
+                _stream("race_sync.m3u8"),
+                str(out_file),
+                None,
+                "ffmpeg",
+                on_progress=lambda _t, _p: None,
+                on_finished=lambda _ok, _m, _o: None,
+                popen_fn=blocking_popen,
+            )
+            self.assertTrue(popen_entered.wait(timeout=2.0))
+
+            # Release popen slightly after stop_and_wait enters so stop_and_wait joins the worker
+            releaser = threading.Timer(0.05, popen_release.set)
+            releaser.start()
+            try:
+                svc.stop_and_wait(timeout=2.0)
+            finally:
+                releaser.cancel()
+
+            self.assertEqual(len(proc_holder), 1)
+            self.assertIn("q\n", proc_holder[0].stdin_writes)
+            self.assertFalse(svc.is_recording)
+            self.assertIsNone(svc.proc)
+
     def test_error_propagation_on_popen_exception(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             out_file = Path(tmp) / "err.mp4"

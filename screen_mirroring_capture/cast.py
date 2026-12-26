@@ -40,6 +40,8 @@ from .generated.cast_channel_pb2 import CastMessage  # type: ignore[attr-defined
 
 log = logging.getLogger(__name__)
 
+_MAX_CLIENTS = 32
+
 NS_CONNECTION = "urn:x-cast:com.google.cast.tp.connection"
 NS_HEARTBEAT = "urn:x-cast:com.google.cast.tp.heartbeat"
 NS_RECEIVER = "urn:x-cast:com.google.cast.receiver"
@@ -160,7 +162,7 @@ class CastReceiver:
         self._server_sock: socket.socket | None = None
         self._tmpdir: tempfile.TemporaryDirectory | None = None
         self._device_uuid: str = uuid.uuid4().hex[:16]
-        self._clients: set[ssl.SSLSocket] = set()
+        self._clients: set[socket.socket] = set()
         self._clients_lock = threading.Lock()
         self._callback_lock = threading.Lock()
         self._callback_executor: ThreadPoolExecutor | None = None
@@ -296,12 +298,34 @@ class CastReceiver:
                 break
             try:
                 conn, addr = sock.accept()
+                with self._clients_lock:
+                    if len(self._clients) >= _MAX_CLIENTS:
+                        log.debug(
+                            "Cast: max concurrent clients (%d) reached, rejecting %s",
+                            _MAX_CLIENTS,
+                            addr,
+                        )
+                        try:
+                            conn.close()
+                        except OSError:
+                            pass
+                        continue
+                    self._clients.add(conn)
                 log.debug("Cast connection from %s", addr)
-                threading.Thread(
-                    target=self._handle_client,
-                    args=(conn,),
-                    daemon=True,
-                ).start()
+                try:
+                    threading.Thread(
+                        target=self._handle_client,
+                        args=(conn,),
+                        daemon=True,
+                    ).start()
+                except Exception:
+                    with self._clients_lock:
+                        self._clients.discard(conn)
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+                    raise
             except socket.timeout:
                 continue
             except ssl.SSLEOFError:

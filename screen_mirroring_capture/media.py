@@ -99,10 +99,10 @@ def _is_safe_media_url(url: str) -> bool:
     """Reject empty, option-like ('-...') or control-character URLs before spawning subprocesses."""
     if not isinstance(url, str):
         return False
+    if any(ch in url for ch in ("\r", "\n", "\x00")):
+        return False
     cleaned = url.strip()
     if not cleaned or cleaned.startswith("-"):
-        return False
-    if any(ch in cleaned for ch in ("\r", "\n", "\x00")):
         return False
     return True
 
@@ -337,6 +337,8 @@ def _build_record_cmd(
     2026-07 nightly) make `-c copy` recordings empty or truncated with it
     (0 packets muxed even though input demuxes fine).
     """
+    if not _is_safe_media_url(url):
+        raise ValueError(f"不安全的流地址：{url!r}")
     cmd = [
         ffmpeg,
         "-hide_banner",

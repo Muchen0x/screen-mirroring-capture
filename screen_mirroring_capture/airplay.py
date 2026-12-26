@@ -20,6 +20,7 @@ from typing import Any, Callable
 
 from cryptography.hazmat.primitives.asymmetric import ed25519
 from zeroconf import ServiceInfo, Zeroconf
+from zeroconf._exceptions import NonUniqueNameException
 
 from .audio_capture import AudioCapture
 from .http_util import ReceiverHTTPServer, read_body
@@ -509,13 +510,19 @@ class AirPlayReceiver:
         )
         try:
             self._zc = Zeroconf(interfaces=[self._ip])
-            self._zc.register_service(self._info)
+            try:
+                self._zc.register_service(self._info)
+                log.debug("AirPlay advertised on %s:%d", self._ip, self._port)
+            except NonUniqueNameException:
+                log.warning(
+                    "AirPlay service name already exists on network, "
+                    "advertising skipped (service still accepts direct connections)"
+                )
         except Exception:
             # Do not leave the listening socket behind when mDNS fails.
             log.debug("AirPlay: mDNS registration failed, rolling back", exc_info=True)
             self.stop()
             raise
-        log.debug("AirPlay advertised on %s:%d", self._ip, self._port)
 
     def stop(self) -> None:
         if self._audio_cap is not None:

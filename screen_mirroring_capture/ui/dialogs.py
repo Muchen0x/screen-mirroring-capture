@@ -26,7 +26,13 @@ from PySide6.QtWidgets import (
 )
 
 from .. import PROTOCOLS
-from ..media import _FORMAT_OPTIONS, _detect_format, _format_duration, _get_duration
+from ..media import (
+    _FORMAT_OPTIONS,
+    _detect_format,
+    _format_duration,
+    _get_duration,
+    _is_safe_media_url,
+)
 from ..services.recorder_service import (
     DEFAULT_RECORD_TEMPLATE,
     RECORD_TEMPLATE_PRESETS,
@@ -553,6 +559,9 @@ class RecordDialog(FramelessDialog):
         url = self._url_edit.text().strip()
         if not url:
             show_notice(self, "提示", "请输入流地址")
+            return
+        if not _is_safe_media_url(url):
+            show_notice(self, "流地址无效", "流地址不能以 '-' 开头或包含换行/控制字符")
             return
         d = self._dir_edit.text().strip()
         if not d:

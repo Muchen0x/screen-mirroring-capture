@@ -46,6 +46,21 @@ class TestGUIHelpers(unittest.TestCase):
         self.assertNotIn("-reconnect", cmd)
         self.assertNotIn("-t", cmd)
 
+    def test_build_record_cmd_rejects_unsafe_urls(self):
+        for bad in ("", "   ", "-f lavfi", "-i secret", "live/a.m3u8\n-y", "live/a.m3u8\r", "live/a.m3u8\x00"):
+            with self.assertRaises(ValueError, msg=f"expected ValueError for {bad!r}"):
+                _build_record_cmd("ffmpeg", bad, "out.mp4")
+
+    def test_cli_record_rejects_unsafe_url_before_spawning(self):
+        from unittest import mock
+        import screen_mirroring_capture.__main__ as main_mod
+
+        with mock.patch.object(main_mod.subprocess, "Popen") as popen_mock:
+            with self.assertRaises(SystemExit) as ctx:
+                main_mod._record("-f lavfi", "out.mp4", None)
+        self.assertEqual(ctx.exception.code, 1)
+        popen_mock.assert_not_called()
+
     def test_parse_port(self):
         self.assertEqual(_parse_port("9090"), 9090)
         self.assertEqual(_parse_port(1), 1)

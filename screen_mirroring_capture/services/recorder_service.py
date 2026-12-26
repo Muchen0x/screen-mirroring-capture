@@ -130,6 +130,7 @@ class RecorderService:
     def __init__(self, *, mark_history_fn: Callable[[str, str], None] = _mark_history_record) -> None:
         self._lock = threading.Lock()
         self._proc: subprocess.Popen | None = None
+        self._worker_thread: threading.Thread | None = None
         self._recording: bool = False
         self._stop_requested: bool = False
         self._last_output_path: str = ""
@@ -284,10 +285,11 @@ class RecorderService:
     ) -> None:
         """Start an ffmpeg recording job on a background daemon thread.
 
-        Raises OSError if the output parent directory cannot be created.
+        Raises ValueError if *url* is unsafe, or OSError if the output parent
+        directory cannot be created.
         """
-        Path(output).parent.mkdir(parents=True, exist_ok=True)
         cmd = _build_record_cmd(ffmpeg, url, output, duration)
+        Path(output).parent.mkdir(parents=True, exist_ok=True)
         log.info("开始录制: %s", " ".join(cmd))
 
         with self._lock:
@@ -314,37 +316,43 @@ class RecorderService:
                 )
                 with self._lock:
                     self._proc = proc
-                assert proc.stderr is not None
-                for raw in proc.stderr:
-                    line = raw.strip()
-                    if not line:
-                        continue
-                    stderr_tail.append(line)
-                    prog = _parse_ffmpeg_progress(line)
-                    if prog:
-                        time_str = prog.get("time", "")
-                        sec = _parse_time_to_seconds(time_str) if time_str else 0.0
-                        size_raw = prog.get("size", "")
-                        speed = prog.get("speed", "")
-                        parts: list[str] = []
-                        if sec > 0:
-                            parts.append(_format_duration(sec))
-                        elif time_str:
-                            parts.append(time_str)
-                        if size_raw:
-                            parts.append(_format_size(size_raw))
-                        if speed:
-                            parts.append(speed)
-                        pct = -1
-                        if duration and duration > 0 and sec > 0:
-                            pct = max(0, min(100, int(sec / duration * 100)))
-                            parts.append(f"{pct}%")
-                        if parts:
-                            on_progress("录制中 · " + " · ".join(parts), pct)
-                rc = proc.wait()
+                    early_stop = self._stop_requested
+                if early_stop:
+                    self._send_graceful_stop(proc, 1.5)
+                    rc = proc.wait()
+                else:
+                    assert proc.stderr is not None
+                    for raw in proc.stderr:
+                        line = raw.strip()
+                        if not line:
+                            continue
+                        stderr_tail.append(line)
+                        prog = _parse_ffmpeg_progress(line)
+                        if prog:
+                            time_str = prog.get("time", "")
+                            sec = _parse_time_to_seconds(time_str) if time_str else 0.0
+                            size_raw = prog.get("size", "")
+                            speed = prog.get("speed", "")
+                            parts: list[str] = []
+                            if sec > 0:
+                                parts.append(_format_duration(sec))
+                            elif time_str:
+                                parts.append(time_str)
+                            if size_raw:
+                                parts.append(_format_size(size_raw))
+                            if speed:
+                                parts.append(speed)
+                            pct = -1
+                            if duration and duration > 0 and sec > 0:
+                                pct = max(0, min(100, int(sec / duration * 100)))
+                                parts.append(f"{pct}%")
+                            if parts:
+                                on_progress("录制中 · " + " · ".join(parts), pct)
+                    rc = proc.wait()
                 with self._lock:
                     self._proc = None
                     self._recording = False
+                    self._worker_thread = None
                     stop_req = self._stop_requested
                 ok = rc == 0 or (stop_req and rc in (0, 255))
                 if ok and Path(output).is_file():
@@ -358,13 +366,17 @@ class RecorderService:
                 with self._lock:
                     self._proc = None
                     self._recording = False
+                    self._worker_thread = None
                     stop_req = self._stop_requested
                 on_finished(False, f"录制异常：{exc}", output)
             finally:
                 if not stop_req:
                     self._start_next_if_queued()
 
-        threading.Thread(target=worker, daemon=True).start()
+        thread = threading.Thread(target=worker, daemon=True)
+        with self._lock:
+            self._worker_thread = thread
+        thread.start()
 
     @staticmethod
     def _send_graceful_stop(proc: subprocess.Popen, grace_timeout: float) -> None:
@@ -401,7 +413,12 @@ class RecorderService:
             if clear_queue:
                 self._queue.clear()
             proc = self._proc
-            if proc is None or proc.poll() is not None:
+            if proc is None:
+                if not self._recording:
+                    return False
+                self._stop_requested = True
+                return True
+            if proc.poll() is not None:
                 return False
             self._stop_requested = True
 
@@ -417,8 +434,17 @@ class RecorderService:
         with self._lock:
             self._queue.clear()
             proc = self._proc
-            if proc is None or proc.poll() is not None:
+            worker_thread = self._worker_thread
+            if proc is None:
+                if not self._recording:
+                    return
+                self._stop_requested = True
+            elif proc.poll() is not None:
                 return
-            self._stop_requested = True
+            else:
+                self._stop_requested = True
 
-        self._send_graceful_stop(proc, timeout)
+        if proc is not None:
+            self._send_graceful_stop(proc, timeout)
+        elif worker_thread is not None and worker_thread is not threading.current_thread():
+            worker_thread.join(timeout=timeout)
