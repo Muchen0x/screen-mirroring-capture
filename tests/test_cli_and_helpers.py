@@ -132,6 +132,111 @@ class TestCastReceiverImprovements(unittest.TestCase):
         finally:
             cast_mod._CERT_CACHE = orig_cache
 
+    def test_on_play_uses_bounded_callback_pool_and_shuts_down_cleanly(self):
+        import threading
+        import time
+        from unittest import mock
+
+        lock = threading.Lock()
+        active = 0
+        max_active = 0
+        completed = 0
+        worker_names: set[str] = set()
+        all_done = threading.Event()
+        total_calls = 12
+
+        def on_play() -> None:
+            nonlocal active, max_active, completed
+            with lock:
+                active += 1
+                if active > max_active:
+                    max_active = active
+                worker_names.add(threading.current_thread().name)
+            try:
+                time.sleep(0.02)
+            finally:
+                with lock:
+                    active -= 1
+                    completed += 1
+                    if completed >= total_calls:
+                        all_done.set()
+
+        urls: list[str] = []
+        recv = CastReceiver("TV1", "127.0.0.1", 8009, urls.append, on_play=on_play)
+        conn = mock.MagicMock()
+        try:
+            for i in range(total_calls):
+                recv._handle_media(
+                    conn,
+                    {
+                        "type": "LOAD",
+                        "requestId": i + 1,
+                        "media": {"contentId": f"live/stream_{i}.m3u8"},
+                    },
+                    "sender-0",
+                    "transport-1",
+                )
+            self.assertTrue(all_done.wait(timeout=5.0), "Not all on_play callbacks finished")
+            self.assertEqual(len(urls), total_calls)
+            self.assertLessEqual(max_active, 2)
+            self.assertLessEqual(len(worker_names), 2)
+            for name in worker_names:
+                self.assertTrue(name.startswith("smc-cast-cb"), f"Unexpected thread name: {name}")
+            self.assertIsNotNone(recv._callback_executor)
+        finally:
+            recv.stop()
+
+        self.assertIsNone(recv._callback_executor)
+        self.assertTrue(recv._callback_closed)
+
+        # Submitting after stop() must be ignored without recreating the executor.
+        before_count = completed
+        recv._handle_media(
+            conn,
+            {
+                "type": "LOAD",
+                "requestId": 999,
+                "media": {"contentId": "live/after_stop.m3u8"},
+            },
+            "sender-0",
+            "transport-1",
+        )
+        time.sleep(0.05)
+        self.assertEqual(completed, before_count)
+        self.assertIsNone(recv._callback_executor)
+
+    def test_on_play_exception_does_not_break_callback_pool(self):
+        import threading
+        from unittest import mock
+
+        second_ran = threading.Event()
+        calls = 0
+
+        def flaky_on_play() -> None:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise RuntimeError("boom")
+            second_ran.set()
+
+        recv = CastReceiver("TV1", "127.0.0.1", 8009, lambda _u: None, on_play=flaky_on_play)
+        conn = mock.MagicMock()
+        try:
+            for req_id in (1, 2):
+                recv._handle_media(
+                    conn,
+                    {
+                        "type": "LOAD",
+                        "requestId": req_id,
+                        "media": {"contentId": f"live/s_{req_id}.m3u8"},
+                    },
+                    "sender-0",
+                    "transport-1",
+                )
+            self.assertTrue(second_ran.wait(timeout=3.0), "Pool stopped working after callback error")
+        finally:
+            recv.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

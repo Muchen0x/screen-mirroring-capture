@@ -66,6 +66,8 @@ ignore = ["E501"]
 [tool.mypy]
 python_version = "3.10"
 files = [
+    "screen_mirroring_capture/__init__.py",
+    "screen_mirroring_capture/__main__.py",
     "screen_mirroring_capture/services",
     "screen_mirroring_capture/storage.py",
     "screen_mirroring_capture/media.py",
@@ -77,6 +79,11 @@ files = [
     "screen_mirroring_capture/cast.py",
     "screen_mirroring_capture/http_util.py",
     "screen_mirroring_capture/single_instance.py",
+    "screen_mirroring_capture/gui.py",
+    "screen_mirroring_capture/pairing.py",
+    "screen_mirroring_capture/audio_capture.py",
+    "screen_mirroring_capture/descriptors.py",
+    "run.py",
 ]
 ignore_missing_imports = true
 warn_unused_ignores = true

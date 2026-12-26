@@ -396,7 +396,7 @@ class HAPSocket:
     def makefile(self, *args, **kwargs):
         import socket as _sock_mod
 
-        return _sock_mod.socket.makefile(self, *args, **kwargs)
+        return getattr(_sock_mod.socket, "makefile")(self, *args, **kwargs)
 
     def _recv_exact(self, n: int) -> bytes | None:
         buf = bytearray()

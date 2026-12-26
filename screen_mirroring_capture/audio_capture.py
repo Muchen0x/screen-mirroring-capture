@@ -14,6 +14,7 @@ from __future__ import annotations
 import logging
 import socket
 import threading
+from typing import BinaryIO, Callable
 
 log = logging.getLogger(__name__)
 
@@ -28,7 +29,9 @@ class AudioCapture:
     written to a closed handle.
     """
 
-    def __init__(self, bind_addr: str = "", on_done: callable | None = None):
+    def __init__(
+        self, bind_addr: str = "", on_done: Callable[[str], None] | None = None
+    ):
         self._sock: socket.socket | None = socket.socket(
             socket.AF_INET, socket.SOCK_DGRAM
         )
@@ -38,7 +41,7 @@ class AudioCapture:
         self._shk: bytes | None = None
         self._duration: float | None = None
         self._running = False
-        self._file = None
+        self._file: BinaryIO | None = None
         self._thread: threading.Thread | None = None
         self._pkt_count = 0
         self._on_done = on_done

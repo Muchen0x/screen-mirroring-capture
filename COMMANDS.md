@@ -47,3 +47,14 @@
 |---|---|
 | `run.bat` | 自动创建 venv → `pip install -e .` → 启动 GUI |
 | `python run.py` | PyInstaller 入口包装，启动 GUI（直接运行也可） |
+
+## 开发与验证命令
+
+以下命令在项目根目录执行（Windows 可使用 `venv\Scripts\python.exe`，需先安装开发依赖 `pip install -e ".[dev]"`）：
+
+| 命令 | 作用 |
+|---|---|
+| `python -m ruff check screen_mirroring_capture tests scripts run.py` | 运行 Ruff 静态代码风格与导入检查 |
+| `python -m mypy --show-error-codes` | 运行 22 个非 Qt 核心模块的静态类型检查（可附加 `--platform linux` 做跨平台校验） |
+| `python -m compileall -q screen_mirroring_capture tests scripts run.py` | 编译校验全仓 Python 语法 |
+| `python -m unittest discover -s tests -v` | 运行全量单元测试与三协议本地回环 E2E 集成测试 |

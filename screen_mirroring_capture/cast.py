@@ -23,6 +23,7 @@ import tempfile
 import threading
 import uuid
 import datetime
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Callable
 
@@ -161,10 +162,37 @@ class CastReceiver:
         self._device_uuid: str = uuid.uuid4().hex[:16]
         self._clients: set[ssl.SSLSocket] = set()
         self._clients_lock = threading.Lock()
+        self._callback_lock = threading.Lock()
+        self._callback_executor: ThreadPoolExecutor | None = None
+        self._callback_closed = False
+
+    def _submit_callback(self, fn: Callable[[], None]) -> bool:
+        """Dispatch a callback on the bounded pool (max_workers=2); returns False if stopped."""
+        def _run() -> None:
+            try:
+                fn()
+            except Exception:
+                log.debug("Cast: callback failed", exc_info=True)
+
+        with self._callback_lock:
+            if self._callback_closed or self._stop_event.is_set():
+                return False
+            if self._callback_executor is None:
+                self._callback_executor = ThreadPoolExecutor(
+                    max_workers=2,
+                    thread_name_prefix="smc-cast-cb",
+                )
+            try:
+                self._callback_executor.submit(_run)
+                return True
+            except RuntimeError:
+                return False
 
     def start(self) -> None:
         """Start the receiver; rolls back every allocated resource on failure."""
         self._stop_event.clear()  # allow restarting after a previous stop()
+        with self._callback_lock:
+            self._callback_closed = False
         self._tmpdir = tempfile.TemporaryDirectory()
         try:
             self._start()
@@ -254,6 +282,12 @@ class CastReceiver:
         if self._tmpdir is not None:
             self._tmpdir.cleanup()
             self._tmpdir = None
+        with self._callback_lock:
+            self._callback_closed = True
+            executor = self._callback_executor
+            self._callback_executor = None
+        if executor is not None:
+            executor.shutdown(wait=False, cancel_futures=True)
 
     def _accept_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -387,7 +421,7 @@ class CastReceiver:
                 log.debug("Cast captured URL: %s", url)
                 self._on_url(url)
                 if self._on_play:
-                    threading.Thread(target=self._on_play, daemon=True).start()
+                    self._submit_callback(self._on_play)
             # Respond with IDLE/FINISHED so the sender exits casting UI.
             resp = json.dumps(
                 {

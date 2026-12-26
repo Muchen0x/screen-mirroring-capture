@@ -58,7 +58,7 @@ _SOCKET_HINTS = {
 def _explain(exc: BaseException) -> str:
     """Turn a bind/start failure into something a user can act on."""
     code = getattr(exc, "winerror", None) or getattr(exc, "errno", None)
-    hint = _SOCKET_HINTS.get(code)
+    hint = _SOCKET_HINTS.get(code) if isinstance(code, int) else None
     if hint:
         return f"{hint}：{exc}"
     return str(exc) or exc.__class__.__name__
