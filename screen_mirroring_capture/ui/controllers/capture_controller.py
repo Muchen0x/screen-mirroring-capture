@@ -2,20 +2,19 @@
 
 from __future__ import annotations
 
-from datetime import datetime
 import logging
-from pathlib import Path
-import sys
 import threading
 import time
+from datetime import datetime
+from pathlib import Path
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QPoint, Qt, QTimer
-from PySide6.QtGui import QAction, QCursor
+from PySide6.QtCore import QPoint, QTimer
+from PySide6.QtGui import QCursor
 from PySide6.QtWidgets import QMenu
 
 from ... import PROTOCOLS
-from ...media import _format_stream_info, _make_playlist_item
+from ...media import _format_duration, _parse_time_to_seconds
 from ...net import list_adapters
 from ...storage import (
     _DEFAULT_PORTS,
@@ -27,24 +26,18 @@ from ...storage import (
     _parse_port,
     _save_config,
     _save_history,
+    default_videos_dir,
 )
-from ..dialogs import ask_text, show_notice
+from ..dialogs import ask_delete_recorded_item, ask_text, show_notice
+from ..state import format_stream_summary as _format_stream_summary
 from ..stream_list import _item_uid
-from ..theme import ACCENT, ERROR, SUCCESS, TEXT_MUTED, WARNING, wrap_url_lines
+from ..theme import wrap_url_lines
 from ..widgets.flow import PlayerIconButton
 
 if TYPE_CHECKING:
     from ..main_window import MainWindow
 
 log = logging.getLogger(__name__)
-
-
-def _mw():
-    return sys.modules["screen_mirroring_capture.ui.main_window"]
-
-
-def _format_stream_summary(info: dict) -> str:
-    return _mw()._format_stream_summary(info)
 
 
 class CaptureController:
@@ -168,11 +161,9 @@ class CaptureController:
         w._start_btn.set_continuous(bool(val))
         self.sync_start_btn_tooltip()
         mode_name = "持续捕获" if val else "单次捕获"
+        if hasattr(w, "_tray_ctrl"):
+            w._tray_ctrl.sync_status()
         if w._running:
-            mode_txt = "持续监听中" if val else "等待投屏"
-            bind_ip = w._active_bind_ip or w._bind_ip
-            suffix = f" ({bind_ip})" if bind_ip else ""
-            w._tray.setToolTip(f"投屏捕获 · {mode_txt}{suffix}")
             w._toast.show_message(f"已切换为{mode_name}模式（立即生效）")
         elif show_toast:
             w._toast.show_message(f"已切换为{mode_name}模式")
@@ -184,6 +175,7 @@ class CaptureController:
         next_desc = "单次捕获" if cont else "持续捕获"
         action = "停止投屏监听" if w._running else "开始投屏监听"
         w._start_btn.setToolTip(f"{action}（当前：{mode_desc}）\n右键切换为{next_desc}")
+        w._sync_mini_window()
 
     def persist_protocols(self) -> None:
         w = self._w
@@ -217,6 +209,7 @@ class CaptureController:
             if proto == "airplay" and audio_on:
                 tip += "\n🎙 已开启 AirPlay 音频同步录制"
             chip.setToolTip(tip)
+        w._sync_mini_window()
 
     def toggle_capture(self) -> None:
         w = self._w
@@ -245,9 +238,7 @@ class CaptureController:
             if "airplay" not in protos:
                 show_notice(w, "提示", "录制 AirPlay 音频需要启用 AirPlay 协议")
                 return
-            folder = (w._config.get("audio_output") or w._config.get("save_dir") or "").strip()
-            if not folder:
-                folder = str(Path.home() / "Videos" / "ScreenMirroringCapture")
+            folder = (w._config.get("audio_output") or w._config.get("save_dir") or "").strip() or default_videos_dir()
             try:
                 Path(folder).mkdir(parents=True, exist_ok=True)
             except OSError as exc:
@@ -267,11 +258,13 @@ class CaptureController:
         w._stop_event.clear()
         w._start_error = ""
         w._active_bind_ip = ""
+        w._active_protocols = {}
         w._capture_count = 0
         w._running = True
         w._start_btn.set_mode("working")
-        w._tray.setToolTip("投屏捕获 · 正在启动…")
-        w._tray_act_toggle.setText("停止监听")
+        if hasattr(w, "_tray_ctrl"):
+            w._tray_ctrl.sync_status()
+            w._tray.setToolTip("投屏捕获 · 正在启动…")
         self.sync_receiver_header()
 
         ports = dict(w._proto_ports)
@@ -286,6 +279,9 @@ class CaptureController:
                     w._bridge.urlCaptured.emit(url)
 
                 def on_started(bound_ip: str, started_protos: list[str]) -> None:
+                    w._active_protocols = {
+                        p: ports.get(p, _DEFAULT_PORTS[p]) for p in started_protos
+                    }
                     log.info(
                         "监听已就绪：设备=%s  IP=%s  协议=%s",
                         device_name,
@@ -294,7 +290,7 @@ class CaptureController:
                     )
                     w._bridge.captureReady.emit(bound_ip)
 
-                _mw().capture(
+                w.capture_streams(
                     name=device_name,
                     port=dlna_port,
                     airplay_port=airplay_port,
@@ -318,6 +314,8 @@ class CaptureController:
 
     def stop_capture(self) -> None:
         w = self._w
+        if w._running and not w._stop_event.is_set():
+            log.info("正在停止监听…")
         w._stop_event.set()
         w._start_btn.set_mode("working")
 
@@ -328,8 +326,8 @@ class CaptureController:
         w._active_bind_ip = bind_ip
         w._start_btn.set_mode("running")
         self.sync_start_btn_tooltip()
-        mode_txt = "持续监听中" if w._continuous_event.is_set() else "等待投屏"
-        w._tray.setToolTip(f"投屏捕获 · {mode_txt} ({bind_ip})")
+        if hasattr(w, "_tray_ctrl"):
+            w._tray_ctrl.sync_status()
         self.sync_receiver_header()
         w._net_monitor.start(initial_ip=bind_ip)
 
@@ -342,16 +340,15 @@ class CaptureController:
         w._net_monitor.stop()
         w._running = False
         w._active_bind_ip = ""
+        w._active_protocols = {}
         w._start_btn.set_mode("idle")
         self.sync_start_btn_tooltip()
-        w._tray_act_toggle.setText("开始监听")
         if w._start_error:
-            w._tray.setToolTip("投屏捕获 · 启动失败")
             w._toast.show_message(f"启动失败：{w._start_error}")
             self._pending_hot_restart = False
             self._hot_restarting = False
-        else:
-            w._tray.setToolTip("投屏捕获 · 未监听")
+        if hasattr(w, "_tray_ctrl"):
+            w._tray_ctrl.sync_status()
         self.sync_receiver_header()
 
         if self._pending_hot_restart:
@@ -403,8 +400,13 @@ class CaptureController:
     def on_url_captured(self, url: str) -> None:
         w = self._w
         w._capture_count += 1
+        log.info("捕获到视频链接：%s", url)
         self.load_url_to_ui(url, record_history=True)
         w._toast.show_message("捕获到新的视频流")
+        if w._mini_window is not None and w._mini_window.isVisible():
+            w._mini_window.notify_new_capture()
+        if hasattr(w, "_tray_ctrl"):
+            w._tray_ctrl.notify_url_captured(url)
         if w._effective_auto_play_player():
             w._player_bar_ctrl.try_auto_play(url)
 
@@ -421,9 +423,17 @@ class CaptureController:
             info = w._stream_info_cache.get(url, {})
             _add_history_record(url, info, remark=remark)
             w._history_records = _load_history()
-            item = w._player_bar_ctrl.append_to_playlist(url, remark)
-            if item is not None:
-                w._selected_uid = str(item.get("uid", ""))
+            existing = (
+                next((i for i in w._playlist_urls if i.get("url") == url), None)
+                if w._config.get("auto_dedupe", False)
+                else None
+            )
+            if existing is not None:
+                w._selected_uid = str(existing.get("uid", ""))
+            else:
+                item = w._player_bar_ctrl.append_to_playlist(url, remark)
+                if item is not None:
+                    w._selected_uid = str(item.get("uid", ""))
 
         w._sync_hero_state()
         if record_history:
@@ -437,10 +447,6 @@ class CaptureController:
         has_url = bool(w._current_url)
         can_record = has_url
         w._btn_copy.setEnabled(has_url)
-        w._btn_record.setEnabled(can_record)
-        w._btn_record.setToolTip(
-            "加入录制队列（当前录制完成后自动接续）" if w._recording else "录制当前流"
-        )
         w._lbl_stream_info.set_record_enabled(can_record)
         w._meta_row_widget.setVisible(has_url)
 
@@ -456,7 +462,8 @@ class CaptureController:
 
         can_play = has_url or bool(w._playlist_urls)
         for i in range(w._players_layout.count()):
-            widget = w._players_layout.itemAt(i).widget()
+            layout_item = w._players_layout.itemAt(i)
+            widget = layout_item.widget() if layout_item is not None else None
             if widget is None:
                 continue
             if isinstance(widget, PlayerIconButton):
@@ -464,6 +471,9 @@ class CaptureController:
                 widget.set_playable(can_play)
             else:
                 widget.setEnabled(True if widget.property("always_enabled") else can_play)
+        w._sync_mini_window()
+        if hasattr(w, "_tray_ctrl"):
+            w._tray_ctrl.sync_status()
 
     def probe_url_async(self, url: str) -> None:
         w = self._w
@@ -536,6 +546,18 @@ class CaptureController:
 
     def refresh_stream_list(self) -> None:
         w = self._w
+        pending_recordings = [
+            {
+                "uid": f"pending:{idx}:{task.output}",
+                "url": task.url,
+                "output": task.output,
+                "remark": task.remark or "",
+                "duration": _format_duration(task.duration) if (task.duration and task.duration > 0) else "",
+                "pending": True,
+                "recorded": False,
+            }
+            for idx, task in enumerate(w._recorder_service.pending_tasks())
+        ]
         w._stream_list.set_data(
             queue_items=w._playlist_urls,
             history_items=w._history_records,
@@ -544,29 +566,74 @@ class CaptureController:
             player_names=list(w._config.get("players", {}).keys()),
             ipc_mode=_get_ipc_mode(w._config),
             auto_dedupe=bool(w._config.get("auto_dedupe", False)),
+            pending_recordings=pending_recordings,
         )
+        w._sync_mini_window()
 
     def on_list_item_selected(self, item: dict, is_history: bool) -> None:
-        w = self._w
         url = item.get("url", "")
         if not url:
             return
         uid = _item_uid(item, is_history=is_history)
         self.load_url_to_ui(url, record_history=False, remark=item.get("remark", ""), selected_uid=uid)
 
+    def _resolve_play_target(self, item: dict) -> tuple[str, bool]:
+        """Resolve playback target for a list item.
+
+        Returns ``(target, is_local_file)``. Recorded items prefer their local
+        file; when that file has been deleted or moved, refresh the list and
+        react clearly instead of failing silently.
+        """
+        w = self._w
+        url = str(item.get("url") or "").strip()
+        if item.get("recorded"):
+            out_path = str(item.get("output") or "").strip()
+            try:
+                local_exists = bool(out_path) and Path(out_path).is_file()
+            except OSError:
+                local_exists = False
+            if local_exists:
+                return out_path, True
+            self.refresh_stream_list()
+            missing_desc = out_path or "未记录文件路径"
+            if url:
+                if w.ask_yes_no_dialog(
+                    w,
+                    "本地文件不存在",
+                    f"本地录制文件不存在或已被移动：\n{missing_desc}\n\n是否改为播放原始在线链接？",
+                ):
+                    return url, False
+                return "", False
+            show_notice(
+                w,
+                "本地文件不存在",
+                f"本地录制文件不存在或已被移动：\n{missing_desc}",
+                kind="warning",
+            )
+            return "", False
+        return url, False
+
     def on_list_item_play(self, item: dict) -> None:
         w = self._w
-        url = item.get("url", "")
-        if not url:
+        play_target, is_local = self._resolve_play_target(item)
+        if not play_target:
             return
         players = list(w._config.get("players", {}).keys())
         target = w._config.get("auto_play_player", "")
         if target not in players:
             target = players[0] if players else ""
         if not target:
-            w._copy_text(url, "未配置播放器，已复制链接")
+            msg = "未配置播放器，已复制本地路径" if is_local else "未配置播放器，已复制链接"
+            w._copy_text(play_target, msg)
             return
-        w._player_bar_ctrl.play_single_url(target, url)
+        w._player_bar_ctrl.play_single_url(target, play_target)
+
+    def on_list_item_play_with_player(self, player_name: str, item: dict) -> None:
+        w = self._w
+        play_target, _is_local = self._resolve_play_target(item)
+        if not play_target:
+            return
+        w._player_bar_ctrl.play_single_url(player_name, play_target)
 
     def on_list_item_record(self, item: dict) -> None:
         w = self._w
@@ -574,11 +641,25 @@ class CaptureController:
         if not url:
             return
         self.load_url_to_ui(url, record_history=False, remark=item.get("remark", ""))
-        w._player_bar_ctrl.on_record_click()
+        duration_hint: float | None = None
+        raw_sec = item.get("duration_sec")
+        if isinstance(raw_sec, (int, float)) and raw_sec > 0:
+            duration_hint = float(raw_sec)
+        else:
+            dur_str = str(item.get("duration") or "").strip()
+            if dur_str and dur_str != "未知":
+                parsed = _parse_time_to_seconds(dur_str)
+                if parsed > 0:
+                    duration_hint = float(parsed)
+        if not w._stream_duration and duration_hint:
+            w._stream_duration = duration_hint
+        host = w._stream_list.window() or w
+        w._player_bar_ctrl.on_record_click(duration_hint=duration_hint, host=host)
 
     def on_list_item_remark(self, item: dict, is_history: bool) -> None:
         w = self._w
-        val = ask_text(w, "修改备注", "请输入新的备注内容：", item.get("remark", ""))
+        host = w._stream_list.window() or w
+        val = ask_text(host, "修改备注", "请输入新的备注内容：", item.get("remark", ""))
         if val is None:
             return
         self.update_remark_everywhere(item.get("url", ""), val, record_id=item.get("id") if is_history else None)
@@ -586,7 +667,12 @@ class CaptureController:
 
     def on_history_add_to_queue(self, item: dict) -> None:
         w = self._w
-        w._player_bar_ctrl.append_to_playlist(item.get("url", ""), item.get("remark", ""))
+        w._player_bar_ctrl.append_to_playlist(
+            item.get("url", ""),
+            item.get("remark", ""),
+            recorded=bool(item.get("recorded")),
+            output=str(item.get("output") or "").strip(),
+        )
         self.refresh_stream_list()
         w._sync_hero_state()
         w._toast.show_message("已加入本次队列")
@@ -598,14 +684,39 @@ class CaptureController:
             label = wrap_url_lines(label, width=48, max_lines=3)
         elif len(label) > 64:
             label = label[:42] + "…" + label[-18:]
-        title = "删除历史记录" if is_history else "删除队列项"
-        msg = (
-            f"确定要删除这条捕获历史吗？\n{label}"
-            if is_history
-            else f"确定要从本次队列中移除这条链接吗？\n{label}"
-        )
-        if not _mw().ask_yes_no(w, title, msg, danger=True):
-            return
+
+        delete_local_file = False
+        out_path = str(item.get("output") or "").strip()
+        if is_history and item.get("recorded"):
+            try:
+                local_exists = bool(out_path and Path(out_path).is_file())
+            except OSError:
+                local_exists = False
+            name = Path(out_path).name if out_path else label
+            host = w._stream_list.window() or w
+            confirmed, delete_local_file = ask_delete_recorded_item(
+                host, name, local_exists=local_exists
+            )
+            if not confirmed:
+                return
+        else:
+            title = "删除历史记录" if is_history else "删除队列项"
+            msg = (
+                f"确定要删除这条捕获历史吗？\n{label}"
+                if is_history
+                else f"确定要从本次队列中移除这条链接吗？\n{label}"
+            )
+            host = w._stream_list.window() or w
+            if not w.ask_yes_no_dialog(host, title, msg, danger=True):
+                return
+
+        if delete_local_file and out_path:
+            try:
+                Path(out_path).unlink(missing_ok=True)
+            except OSError as exc:
+                log.debug("删除本地录制文件失败: %s (%s)", out_path, exc)
+                w._toast.show_message(f"本地文件删除失败：{exc}")
+
         if is_history:
             rec_id = item.get("id")
             with _HISTORY_LOCK:
@@ -649,7 +760,7 @@ class CaptureController:
         if is_history:
             if not w._history_records:
                 return
-            if not _mw().ask_yes_no(w, "清空历史", "确定要清空全部捕获历史吗？", danger=True):
+            if not w.ask_yes_no_dialog(w, "清空历史", "确定要清空全部捕获历史吗？", danger=True):
                 return
             with _HISTORY_LOCK:
                 _save_history([])
@@ -659,7 +770,7 @@ class CaptureController:
         else:
             if not w._playlist_urls:
                 return
-            if not _mw().ask_yes_no(
+            if not w.ask_yes_no_dialog(
                 w,
                 "清空队列",
                 f"确定要清空本次队列中的全部 {len(w._playlist_urls)} 条链接吗？",
@@ -671,3 +782,23 @@ class CaptureController:
             self.refresh_stream_list()
             w._sync_hero_state()
             w._toast.show_message("本次队列已清空")
+
+    def clear_recorded_history(self) -> None:
+        w = self._w
+        recorded_count = sum(1 for r in w._history_records if r.get("recorded"))
+        if recorded_count == 0:
+            return
+        host = w._stream_list.window() or w
+        if not w.ask_yes_no_dialog(
+            host,
+            "清空录制记录",
+            f"确定要清空全部 {recorded_count} 条录制记录吗？\n（仅清除记录，不会删除本地视频文件）",
+            danger=True,
+        ):
+            return
+        with _HISTORY_LOCK:
+            records = [r for r in _load_history() if not r.get("recorded")]
+            _save_history(records)
+            w._history_records = records
+        self.refresh_stream_list()
+        w._toast.show_message("录制记录已清空")

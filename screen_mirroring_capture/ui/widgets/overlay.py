@@ -4,14 +4,12 @@ from __future__ import annotations
 
 import math
 
-from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
-    QCursor,
     QFontMetrics,
     QMouseEvent,
     QPainter,
-    QPainterPath,
     QPen,
     QTextLayout,
     QTextOption,
@@ -22,7 +20,6 @@ from PySide6.QtWidgets import (
     QAbstractScrollArea,
     QFrame,
     QHBoxLayout,
-    QLabel,
     QPushButton,
     QSizePolicy,
     QSplitter,
@@ -34,25 +31,19 @@ from ..theme import (
     ACCENT,
     ACCENT_SOFT,
     BG_CARD,
-    BG_HOVER,
-    BG_PRESSED,
-    BG_SUBTLE,
     BG_SURFACE,
     BORDER_COLOR,
     ERROR,
-    ERROR_SOFT,
     RADIUS,
     RADIUS_SM,
-    TEXT_BUTTON,
     TEXT_DISABLED,
-    TEXT_MUTED,
     TEXT_PRIMARY,
     TEXT_SECONDARY,
     WARNING,
     draw_vector_icon,
     ui_font,
 )
-from .buttons import _now_ms
+
 
 class CardFrame(QFrame):
     """Pure-white 8px rounded card with 1px #CBD0D8 border."""
@@ -88,8 +79,8 @@ class SegmentedToggle(QWidget):
 
         for key, label in options:
             btn = QPushButton(label, self)
-            btn.setFocusPolicy(Qt.NoFocus)
-            btn.setCursor(Qt.PointingHandCursor)
+            btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.setFixedHeight(height - 4)
             btn.clicked.connect(lambda _=False, k=key: self.set_current(k, emit=True))
             lay.addWidget(btn)
@@ -135,8 +126,8 @@ class SegmentedToggle(QWidget):
 
     def paintEvent(self, _event) -> None:
         p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing, True)
-        p.setPen(Qt.NoPen)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QColor("#E6E8EC"))
         p.drawRoundedRect(QRectF(0, 0, self.width(), self.height()), RADIUS, RADIUS)
 
@@ -151,8 +142,8 @@ class _BadgeSegment(QAbstractButton):
         self._hovered = False
         self.setToolTip(tooltip)
         self.setFixedHeight(24)
-        self.setFocusPolicy(Qt.NoFocus)
-        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
         self._recalc_width()
 
     def set_count(self, n: int) -> None:
@@ -183,9 +174,9 @@ class _BadgeSegment(QAbstractButton):
 
     def paintEvent(self, _event) -> None:
         p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         if self._hovered:
-            p.setPen(Qt.NoPen)
+            p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QColor(0, 0, 0, 14))
             p.drawRoundedRect(QRectF(1, 1, self.width() - 2, self.height() - 2), RADIUS_SM, RADIUS_SM)
 
@@ -200,7 +191,7 @@ class _BadgeSegment(QAbstractButton):
         x0 = (self.width() - total) / 2.0
         draw_vector_icon(p, self._glyph, QRectF(x0, (self.height() - box) / 2.0, box, box), col, pen_width=1.35)
         p.setPen(col)
-        p.drawText(QRectF(x0 + box + gap, 0, nw + 4, self.height()), Qt.AlignVCenter | Qt.AlignLeft, num_txt)
+        p.drawText(QRectF(x0 + box + gap, 0, nw + 4, self.height()), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, num_txt)
 
 
 class LogBadgeBar(QWidget):
@@ -247,7 +238,7 @@ class LogBadgeBar(QWidget):
 
     def paintEvent(self, _event) -> None:
         p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         p.setPen(QPen(QColor(BORDER_COLOR), 1.0))
         p.setBrush(QColor(BG_CARD))
         p.drawRoundedRect(QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0), RADIUS, RADIUS)
@@ -257,7 +248,7 @@ class _SeamHandle(QSplitterHandle):
     def __init__(self, orientation: Qt.Orientation, parent: QSplitter):
         super().__init__(orientation, parent)
         self._hovered = False
-        self.setCursor(Qt.SplitVCursor if orientation == Qt.Vertical else Qt.SplitHCursor)
+        self.setCursor(Qt.CursorShape.SplitVCursor if orientation == Qt.Orientation.Vertical else Qt.CursorShape.SplitHCursor)
 
     def enterEvent(self, event) -> None:
         self._hovered = True
@@ -271,12 +262,12 @@ class _SeamHandle(QSplitterHandle):
 
     def paintEvent(self, _event) -> None:
         p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         p.fillRect(self.rect(), QColor(BG_SURFACE))
-        if self.orientation() == Qt.Vertical:
+        if self.orientation() == Qt.Orientation.Vertical:
             cy = self.height() / 2.0
             # Subtle 1.5px full-width seam line aligned with 8px outer margins
-            p.setPen(Qt.NoPen)
+            p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QColor("#D5DAE2"))
             p.drawRoundedRect(QRectF(8.0, cy - 0.75, max(0.0, self.width() - 16.0), 1.5), 0.75, 0.75)
             # Prominent central pill thumb (~15% width)
@@ -289,7 +280,7 @@ class _SeamHandle(QSplitterHandle):
 class SeamSplitter(QSplitter):
     """audio-splitter style 6px seam splitter with 2px fine line + central pill thumb."""
 
-    def __init__(self, orientation: Qt.Orientation = Qt.Vertical, parent: QWidget | None = None):
+    def __init__(self, orientation: Qt.Orientation = Qt.Orientation.Vertical, parent: QWidget | None = None):
         super().__init__(orientation, parent)
         self.setHandleWidth(8)
         self.setChildrenCollapsible(True)
@@ -303,8 +294,8 @@ class ToastOverlay(QWidget):
 
     def __init__(self, parent: QWidget):
         super().__init__(parent)
-        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
-        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self._text = ""
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
@@ -329,13 +320,13 @@ class ToastOverlay(QWidget):
 
     def paintEvent(self, _event) -> None:
         p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         p.setPen(QPen(QColor(BORDER_COLOR), 1.0))
         p.setBrush(QColor(36, 36, 36, 232))
         p.drawRoundedRect(QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0), RADIUS, RADIUS)
         p.setFont(ui_font(9.0))
         p.setPen(QColor("#FFFFFF"))
-        p.drawText(self.rect(), Qt.AlignCenter, self._text)
+        p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self._text)
 
 
 class OverlayScrollBar(QWidget):
@@ -359,12 +350,12 @@ class OverlayScrollBar(QWidget):
         self._hovered = False
         self._dragging = False
         self._drag_grab_y = 0.0
-        self.setAttribute(Qt.WA_NoSystemBackground, True)
-        self.setAttribute(Qt.WA_TranslucentBackground, True)
-        self.setCursor(Qt.ArrowCursor)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setCursor(Qt.CursorShape.ArrowCursor)
         self.hide()
 
-        area.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        area.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         area.installEventFilter(self)
         vbar = area.verticalScrollBar()
         vbar.rangeChanged.connect(self._sync_state)
@@ -412,7 +403,7 @@ class OverlayScrollBar(QWidget):
                 self.hide()
 
     def eventFilter(self, obj, event) -> bool:
-        if obj is self._area and event.type() in (QEvent.Resize, QEvent.Show, QEvent.LayoutRequest):
+        if obj is self._area and event.type() in (QEvent.Type.Resize, QEvent.Type.Show, QEvent.Type.LayoutRequest):
             self._sync_geometry()
             self._sync_state()
         return super().eventFilter(obj, event)
@@ -428,7 +419,7 @@ class OverlayScrollBar(QWidget):
         super().leaveEvent(event)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
-        if event.button() != Qt.LeftButton:
+        if event.button() != Qt.MouseButton.LeftButton:
             return super().mousePressEvent(event)
         geom = self._thumb_geometry()
         if geom is None:
@@ -460,7 +451,7 @@ class OverlayScrollBar(QWidget):
         event.accept()
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
-        if self._dragging and event.button() == Qt.LeftButton:
+        if self._dragging and event.button() == Qt.MouseButton.LeftButton:
             self._dragging = False
             self.update()
             event.accept()
@@ -481,9 +472,9 @@ class OverlayScrollBar(QWidget):
             return
         _track_top, _track_len, ty, th = geom
         p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         bx = float(self.width() - self.BAR_W - self.EDGE_GAP)
-        p.setPen(Qt.NoPen)
+        p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QColor(self.COLOR_HOT if (self._hovered or self._dragging) else self.COLOR_NORMAL))
         p.drawRoundedRect(QRectF(bx, ty, float(self.BAR_W), th), self.BAR_W / 2.0, self.BAR_W / 2.0)
 
@@ -494,15 +485,16 @@ def install_overlay_scrollbar(area: QAbstractScrollArea) -> OverlayScrollBar:
 
 
 class _StreamRecordButton(QAbstractButton):
-    """Compact rounded-square record button nested at the top-right notch of StreamInfoBar."""
+    """Compact borderless record button embedded inside StreamInfoBar."""
 
-    def __init__(self, size: int = 24, parent: QWidget | None = None):
+    def __init__(self, size: int = 20, parent: QWidget | None = None):
         super().__init__(parent)
         self._hovered = False
         self._pressed = False
         self.setFixedSize(size, size)
-        self.setFocusPolicy(Qt.NoFocus)
-        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setToolTip("录制当前视频流")
 
     def enterEvent(self, event) -> None:
@@ -517,7 +509,7 @@ class _StreamRecordButton(QAbstractButton):
         super().leaveEvent(event)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
-        if event.button() == Qt.LeftButton:
+        if event.button() == Qt.MouseButton.LeftButton:
             self._pressed = True
             self.update()
         super().mousePressEvent(event)
@@ -529,52 +521,53 @@ class _StreamRecordButton(QAbstractButton):
 
     def paintEvent(self, _event) -> None:
         p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing, True)
-        rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setPen(Qt.PenStyle.NoPen)
+        bg: QColor | None = None
+        icon_sz = 21.0
+        pen_w = 1.6
         if not self.isEnabled():
-            bg = QColor("#F4F5F7")
-            border = QColor("#E5E9F0")
             fg = QColor(TEXT_DISABLED)
         elif self._pressed:
-            bg = QColor("#DCEBFA")
-            border = QColor("#8ABCEB")
-            fg = QColor(ACCENT)
+            bg = QColor("#EEAEB5")
+            fg = QColor("#8F1418")
+            icon_sz = 20.5
+            pen_w = 1.7
         elif self._hovered:
-            bg = QColor("#EBF4FF")
-            border = QColor("#9EC5EE")
-            fg = QColor(ACCENT)
+            bg = QColor("#F6C9CE")
+            fg = QColor("#B41E22")
+            icon_sz = 22.5
+            pen_w = 1.75
         else:
-            bg = QColor("#F6F8FB")
-            border = QColor("#DCE2EA")
-            fg = QColor(TEXT_BUTTON)
-        p.setPen(QPen(border, 1.0))
-        p.setBrush(bg)
-        p.drawRoundedRect(rect, 5.0, 5.0)
-        icon_sz = 12.5
+            fg = QColor("#D13438")
+        if bg is not None:
+            p.setBrush(bg)
+            p.drawEllipse(QRectF(0.0, 0.0, float(self.width()), float(self.height())))
         box = QRectF((self.width() - icon_sz) / 2.0, (self.height() - icon_sz) / 2.0, icon_sz, icon_sz)
-        draw_vector_icon(p, "record", box, fg, pen_width=1.45)
+        draw_vector_icon(p, "record", box, fg, pen_width=pen_w)
 
 
 class StreamInfoBar(QWidget):
-    """Stream metadata pill with top-right rounded-square record button; line 2+ wraps full width."""
+    """Stream metadata pill with borderless record button: far right on 1 line, end of last line when wrapped."""
 
     recordClicked = Signal()
 
-    BTN_SIZE = 24
-    H_GAP = 5
-    V_GAP = 3
+    BTN_SIZE = 20
+    MIN_HEIGHT = 24
+    H_GAP = 6
     PAD_X = 8
+    BTN_PAD_R = 4
     PAD_Y = 4
+    LINE_SPACING = 2.0
     CORNER_R = 5.0
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
         self._text = ""
-        self.setFont(ui_font(8.3))
-        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
-
         self.record_button = _StreamRecordButton(size=self.BTN_SIZE, parent=self)
         self.record_button.clicked.connect(self.recordClicked.emit)
+        self.setFont(ui_font(8.3))
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self._position_button()
 
     def text(self) -> str:
@@ -585,6 +578,7 @@ class StreamInfoBar(QWidget):
         if self._text == new_text:
             return
         self._text = new_text
+        self._position_button()
         self.updateGeometry()
         self.update()
 
@@ -592,54 +586,81 @@ class StreamInfoBar(QWidget):
         self.record_button.setEnabled(bool(enabled))
 
     def _position_button(self) -> None:
-        self.record_button.move(max(0, self.width() - self.BTN_SIZE), 0)
+        if not hasattr(self, "record_button"):
+            return
+        _, _, _, btn_pos = self._build_layout(self.width(), actual_h=self.height())
+        self.record_button.move(btn_pos)
         self.record_button.raise_()
 
-    def _build_layout(self, total_w: int) -> tuple[QTextLayout, int, int]:
+    def _build_layout(
+        self,
+        total_w: int,
+        actual_h: int | None = None,
+    ) -> tuple[QTextLayout, int, int, QPoint]:
         w = max(80, int(total_w))
-        nw = self.BTN_SIZE + self.H_GAP
-        nh = self.BTN_SIZE + self.V_GAP
-        line0_w = max(40.0, float(w - nw - self.PAD_X * 2))
         full_w = max(40.0, float(w - self.PAD_X * 2))
+        max_btn_x = max(0, w - self.BTN_PAD_R - self.BTN_SIZE)
+        single_line_max_w = max(40.0, float(max_btn_x - self.PAD_X - self.H_GAP))
 
         layout = QTextLayout(self._text, self.font())
         opt = QTextOption()
-        opt.setWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
+        opt.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
         layout.setTextOption(opt)
 
         layout.beginLayout()
-        line_idx = 0
         y = float(self.PAD_Y)
-        last_bottom = float(self.BTN_SIZE)
+        lines = []
         while True:
             line = layout.createLine()
             if not line.isValid():
                 break
-            if line_idx == 0:
-                line.setLineWidth(line0_w)
-                y0 = max(float(self.PAD_Y), (self.BTN_SIZE - line.height()) / 2.0)
-                line.setPosition(QPointF(float(self.PAD_X), y0))
-                last_bottom = y0 + line.height()
-                y = max(last_bottom + 2.0, float(nh + 2))
-            else:
-                line.setLineWidth(full_w)
-                line.setPosition(QPointF(float(self.PAD_X), y))
-                last_bottom = y + line.height()
-                y = last_bottom + 1.0
-            line_idx += 1
+            line.setLineWidth(full_w)
+            line.setPosition(QPointF(float(self.PAD_X), y))
+            lines.append(line)
+            y += line.height() + self.LINE_SPACING
         layout.endLayout()
 
-        if line_idx <= 1:
-            req_h = max(self.BTN_SIZE, int(math.ceil(last_bottom + self.PAD_Y)))
+        line_count = len(lines)
+        if line_count == 0:
+            req_h = self.MIN_HEIGHT
+            eff_h = max(req_h, int(actual_h)) if actual_h and actual_h > 0 else req_h
+            btn_y = max(0, int(round((eff_h - self.BTN_SIZE) / 2.0)))
+            return layout, 0, req_h, QPoint(max_btn_x, btn_y)
+
+        if line_count == 1 and lines[0].naturalTextWidth() <= single_line_max_w:
+            line0 = lines[0]
+            req_h = max(self.MIN_HEIGHT, int(math.ceil(line0.height() + self.PAD_Y * 2)))
+            eff_h = max(req_h, int(actual_h)) if actual_h and actual_h > 0 else req_h
+            y0 = max(float(self.PAD_Y), (eff_h - line0.height()) / 2.0)
+            line0.setPosition(QPointF(float(self.PAD_X), y0))
+            btn_y = max(0, int(round((eff_h - self.BTN_SIZE) / 2.0)))
+            return layout, 1, req_h, QPoint(max_btn_x, btn_y)
+
+        last_line = lines[-1]
+        last_y = last_line.position().y()
+        last_h = last_line.height()
+        last_w = last_line.naturalTextWidth()
+        inline_x = int(math.ceil(self.PAD_X + last_w + self.H_GAP))
+
+        btn_x = max_btn_x
+        if inline_x <= max_btn_x:
+            btn_y = max(0, int(round(last_y + (last_h - self.BTN_SIZE) / 2.0)))
+            req_h = max(
+                self.MIN_HEIGHT,
+                int(math.ceil(last_y + last_h + self.PAD_Y)),
+                btn_y + self.BTN_SIZE + 2,
+            )
         else:
-            req_h = max(nh + 16, int(math.ceil(last_bottom + self.PAD_Y + 1.0)))
-        return layout, line_idx, req_h
+            btn_y = int(math.ceil(last_y + last_h + self.LINE_SPACING))
+            req_h = max(self.MIN_HEIGHT, btn_y + self.BTN_SIZE + self.PAD_Y)
+
+        return layout, line_count, req_h, QPoint(btn_x, btn_y)
 
     def hasHeightForWidth(self) -> bool:
         return True
 
     def heightForWidth(self, width: int) -> int:
-        _, _, h = self._build_layout(width)
+        _, _, h, _ = self._build_layout(width)
         return h
 
     def sizeHint(self) -> QSize:
@@ -647,48 +668,36 @@ class StreamInfoBar(QWidget):
         return QSize(max(120, w), self.heightForWidth(max(120, w)))
 
     def minimumSizeHint(self) -> QSize:
-        return QSize(120, self.BTN_SIZE)
+        return QSize(120, self.MIN_HEIGHT)
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         self._position_button()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._position_button()
+
+    def changeEvent(self, event) -> None:
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.FontChange:
+            self._position_button()
+            self.updateGeometry()
+            self.update()
 
     def paintEvent(self, _event) -> None:
         w = float(self.width())
         h = float(self.height())
         if w <= 1.0 or h <= 1.0:
             return
-        layout, line_count, _ = self._build_layout(self.width())
-        nw = float(self.BTN_SIZE + self.H_GAP)
-        nh = float(self.BTN_SIZE + self.V_GAP)
+        layout, _, _, _ = self._build_layout(self.width(), actual_h=self.height())
         r = self.CORNER_R
 
         p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing, True)
-        p.setPen(Qt.NoPen)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QColor(ACCENT_SOFT))
-
-        if line_count <= 1 or h < nh + 2.0 * r or w <= nw + 2.0 * r:
-            p.drawRoundedRect(QRectF(0.0, 0.0, max(0.0, w - nw), h), r, r)
-        else:
-            x_cut = w - nw
-            y_cut = nh
-            cr = min(r, x_cut / 2.0, y_cut / 2.0, (h - y_cut) / 2.0)
-            path = QPainterPath()
-            path.moveTo(0.0, cr)
-            path.arcTo(0.0, 0.0, 2.0 * cr, 2.0 * cr, 180.0, -90.0)
-            path.lineTo(x_cut - cr, 0.0)
-            path.arcTo(x_cut - 2.0 * cr, 0.0, 2.0 * cr, 2.0 * cr, 90.0, -90.0)
-            path.lineTo(x_cut, y_cut - cr)
-            path.arcTo(x_cut, y_cut - 2.0 * cr, 2.0 * cr, 2.0 * cr, 180.0, 90.0)
-            path.lineTo(w - cr, y_cut)
-            path.arcTo(w - 2.0 * cr, y_cut, 2.0 * cr, 2.0 * cr, 90.0, -90.0)
-            path.lineTo(w, h - cr)
-            path.arcTo(w - 2.0 * cr, h - 2.0 * cr, 2.0 * cr, 2.0 * cr, 0.0, -90.0)
-            path.lineTo(cr, h)
-            path.arcTo(0.0, h - 2.0 * cr, 2.0 * cr, 2.0 * cr, 270.0, -90.0)
-            path.closeSubpath()
-            p.drawPath(path)
+        p.drawRoundedRect(QRectF(0.0, 0.0, w, h), r, r)
 
         p.setPen(QColor(ACCENT))
         layout.draw(p, QPointF(0.0, 0.0))

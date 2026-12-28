@@ -102,31 +102,38 @@ def app_icon() -> QIcon:
 def build_light_palette() -> QPalette:
     """Return an explicit light QPalette so OS dark-mode / windows11 defaults never bleed in."""
     pal = QPalette()
-    pal.setColor(QPalette.Window, QColor(BG_SURFACE))
-    pal.setColor(QPalette.WindowText, QColor(TEXT_PRIMARY))
-    pal.setColor(QPalette.Base, QColor(BG_CARD))
-    pal.setColor(QPalette.AlternateBase, QColor(BG_SUBTLE))
-    pal.setColor(QPalette.ToolTipBase, QColor(BG_CARD))
-    pal.setColor(QPalette.ToolTipText, QColor(TEXT_PRIMARY))
-    pal.setColor(QPalette.Text, QColor(TEXT_PRIMARY))
-    pal.setColor(QPalette.Button, QColor(BG_CARD))
-    pal.setColor(QPalette.ButtonText, QColor(TEXT_PRIMARY))
-    pal.setColor(QPalette.Highlight, QColor(ACCENT))
-    pal.setColor(QPalette.HighlightedText, QColor("#FFFFFF"))
-    pal.setColor(QPalette.PlaceholderText, QColor(TEXT_MUTED))
-    pal.setColor(QPalette.Disabled, QPalette.WindowText, QColor(TEXT_DISABLED))
-    pal.setColor(QPalette.Disabled, QPalette.Text, QColor(TEXT_DISABLED))
-    pal.setColor(QPalette.Disabled, QPalette.ButtonText, QColor(TEXT_DISABLED))
+    pal.setColor(QPalette.ColorRole.Window, QColor(BG_SURFACE))
+    pal.setColor(QPalette.ColorRole.WindowText, QColor(TEXT_PRIMARY))
+    pal.setColor(QPalette.ColorRole.Base, QColor(BG_CARD))
+    pal.setColor(QPalette.ColorRole.AlternateBase, QColor(BG_SUBTLE))
+    pal.setColor(QPalette.ColorRole.ToolTipBase, QColor(BG_CARD))
+    pal.setColor(QPalette.ColorRole.ToolTipText, QColor(TEXT_PRIMARY))
+    pal.setColor(QPalette.ColorRole.Text, QColor(TEXT_PRIMARY))
+    pal.setColor(QPalette.ColorRole.Button, QColor(BG_CARD))
+    pal.setColor(QPalette.ColorRole.ButtonText, QColor(TEXT_PRIMARY))
+    pal.setColor(QPalette.ColorRole.Highlight, QColor(ACCENT))
+    pal.setColor(QPalette.ColorRole.HighlightedText, QColor("#FFFFFF"))
+    pal.setColor(QPalette.ColorRole.PlaceholderText, QColor(TEXT_MUTED))
+    pal.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.WindowText, QColor(TEXT_DISABLED))
+    pal.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Text, QColor(TEXT_DISABLED))
+    pal.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.ButtonText, QColor(TEXT_DISABLED))
     return pal
 
 
 class CompactToolTipStyle(QProxyStyle):
-    """Remove Windows 11 style's oversized native QToolTip frame margin."""
+    """Remove Windows 11 style's oversized native QToolTip frame margin and make tooltips responsive."""
 
     def pixelMetric(self, metric, option=None, widget=None):
-        if metric == QStyle.PM_ToolTipLabelFrameWidth:
+        if metric == QStyle.PixelMetric.PM_ToolTipLabelFrameWidth:
             return 0
         return super().pixelMetric(metric, option, widget)
+
+    def styleHint(self, hint, option=None, widget=None, returnData=None):
+        if hint == QStyle.StyleHint.SH_ToolTip_WakeUpDelay:
+            return 250
+        if hint == QStyle.StyleHint.SH_ToolTip_FallAsleepDelay:
+            return 2500
+        return super().styleHint(hint, option, widget, returnData)
 
 
 def build_app_stylesheet() -> str:
@@ -333,15 +340,15 @@ def draw_vector_icon(
 ) -> None:
     """Draw a crisp anti-aliased vector glyph centered inside *rect*."""
     painter.save()
-    painter.setRenderHint(QPainter.Antialiasing, True)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
     cx = rect.center().x()
     cy = rect.center().y()
     s = min(rect.width(), rect.height())
     r = s * 0.42
 
-    pen = QPen(color, pen_width, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+    pen = QPen(color, pen_width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
     painter.setPen(pen)
-    painter.setBrush(Qt.NoBrush)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
 
     if name == "minimize":
         painter.drawLine(QPointF(cx - r * 0.9, cy + 0.5), QPointF(cx + r * 0.9, cy + 0.5))
@@ -452,26 +459,35 @@ def draw_vector_icon(
         painter.drawLine(QPointF(cx - d * 0.9, cy + d * 0.9), QPointF(cx - d * 0.35, cy + d * 0.9))
 
     elif name == "play":
-        tri = QPolygonF([
+        play_tri = QPolygonF([
             QPointF(cx - r * 0.55, cy - r * 0.78),
             QPointF(cx + r * 0.85, cy),
             QPointF(cx - r * 0.55, cy + r * 0.78),
         ])
         painter.setBrush(QBrush(color))
-        painter.setPen(Qt.NoPen)
-        painter.drawPolygon(tri)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.drawPolygon(play_tri)
 
     elif name == "record":
         painter.drawEllipse(QPointF(cx, cy), r * 0.88, r * 0.88)
         painter.setBrush(QBrush(color))
-        painter.setPen(Qt.NoPen)
+        painter.setPen(Qt.PenStyle.NoPen)
         painter.drawEllipse(QPointF(cx, cy), r * 0.46, r * 0.46)
 
     elif name == "stop":
         box = QRectF(cx - r * 0.65, cy - r * 0.65, r * 1.3, r * 1.3)
         painter.setBrush(QBrush(color))
-        painter.setPen(Qt.NoPen)
+        painter.setPen(Qt.PenStyle.NoPen)
         painter.drawRoundedRect(box, 2.0, 2.0)
+
+    elif name == "pause":
+        painter.setBrush(QBrush(color))
+        painter.setPen(Qt.PenStyle.NoPen)
+        bw = r * 0.42
+        bh = r * 1.44
+        gap = r * 0.24
+        painter.drawRoundedRect(QRectF(cx - gap - bw, cy - bh / 2, bw, bh), 1.2, 1.2)
+        painter.drawRoundedRect(QRectF(cx + gap, cy - bh / 2, bw, bh), 1.2, 1.2)
 
     elif name == "plus":
         d = r * 0.78
@@ -521,24 +537,42 @@ def draw_vector_icon(
         painter.drawLine(QPointF(cx - d, cy - d), QPointF(cx + d, cy + d))
         painter.drawLine(QPointF(cx + d, cy - d), QPointF(cx - d, cy + d))
 
+    elif name == "mini_mode":
+        # Picture-in-Picture / mini floating window icon
+        outer_rect = QRectF(cx - r * 0.92, cy - r * 0.78, r * 1.84, r * 1.56)
+        painter.drawRoundedRect(outer_rect, 2.0, 2.0)
+        pip_rect = QRectF(cx + r * 0.02, cy + r * 0.02, r * 0.66, r * 0.52)
+        painter.setBrush(QBrush(color))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.drawRoundedRect(pip_rect, 1.2, 1.2)
+
+    elif name == "pin":
+        # Minimalist thumbtack pin tilted 45 degrees
+        d = r * 0.85
+        painter.drawLine(QPointF(cx - d * 0.15, cy - d * 0.75), QPointF(cx + d * 0.75, cy + d * 0.15))
+        painter.drawLine(QPointF(cx - d * 0.48, cy + d * 0.15), QPointF(cx + d * 0.38, cy - d * 0.35))
+        painter.drawLine(QPointF(cx - d * 0.15, cy + d * 0.48), QPointF(cx + d * 0.35, cy - d * 0.38))
+        painter.drawLine(QPointF(cx - d * 0.52, cy + d * 0.12), QPointF(cx - d * 0.12, cy + d * 0.52))
+        painter.drawLine(QPointF(cx - d * 0.32, cy + d * 0.32), QPointF(cx - d * 0.85, cy + d * 0.85))
+
     elif name == "warn_badge":
         rt = r * 1.05
-        tri = QPolygonF([
+        warn_tri = QPolygonF([
             QPointF(cx, cy - rt * 0.92),
             QPointF(cx + rt * 0.86, cy + rt * 0.62),
             QPointF(cx - rt * 0.86, cy + rt * 0.62),
         ])
-        painter.drawPolygon(tri)
+        painter.drawPolygon(warn_tri)
         painter.drawLine(QPointF(cx, cy - rt * 0.32), QPointF(cx, cy + rt * 0.14))
         painter.setBrush(QBrush(color))
-        painter.setPen(Qt.NoPen)
+        painter.setPen(Qt.PenStyle.NoPen)
         painter.drawEllipse(QPointF(cx, cy + rt * 0.38), pen_width * 0.65, pen_width * 0.65)
 
     elif name == "info_badge":
         painter.drawEllipse(QPointF(cx, cy), r * 0.92, r * 0.92)
         painter.drawLine(QPointF(cx, cy - r * 0.06), QPointF(cx, cy + r * 0.52))
         painter.setBrush(QBrush(color))
-        painter.setPen(Qt.NoPen)
+        painter.setPen(Qt.PenStyle.NoPen)
         painter.drawEllipse(QPointF(cx, cy - r * 0.45), pen_width * 0.68, pen_width * 0.68)
 
     elif name == "mic":
@@ -552,14 +586,14 @@ def draw_vector_icon(
     elif name == "player":
         frame = QRectF(cx - r * 0.95, cy - r * 0.72, r * 1.90, r * 1.44)
         painter.drawRoundedRect(frame, 2.2, 2.2)
-        tri = QPolygonF([
+        player_tri = QPolygonF([
             QPointF(cx - r * 0.28, cy - r * 0.38),
             QPointF(cx + r * 0.42, cy),
             QPointF(cx - r * 0.28, cy + r * 0.38),
         ])
         painter.setBrush(QBrush(color))
-        painter.setPen(Qt.NoPen)
-        painter.drawPolygon(tri)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.drawPolygon(player_tri)
 
     painter.restore()
 
@@ -573,10 +607,10 @@ def make_vector_icon(
     """Render a crisp HiDPI QIcon from draw_vector_icon."""
     scale = 2
     pm = QPixmap(size * scale, size * scale)
-    pm.fill(Qt.transparent)
+    pm.fill(Qt.GlobalColor.transparent)
     pm.setDevicePixelRatio(float(scale))
     p = QPainter(pm)
-    p.setRenderHint(QPainter.Antialiasing, True)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
     draw_vector_icon(p, name, QRectF(0.0, 0.0, float(size), float(size)), QColor(color), pen_width=pen_width)
     p.end()
     return QIcon(pm)

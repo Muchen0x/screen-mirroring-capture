@@ -15,8 +15,8 @@ behind an opaque host window in Z-order:
 from __future__ import annotations
 
 import ctypes
-from ctypes import wintypes
 import sys
+from ctypes import wintypes
 
 from PySide6.QtCore import QRectF, Qt
 from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen
@@ -369,10 +369,10 @@ class LayeredRoundedShell:
     def _render_layered_bitmap(self, x: int, y: int, w: int, h: int, radius: float) -> None:
         if not self._hwnd or w <= 0 or h <= 0:
             return
-        img = QImage(w, h, QImage.Format_ARGB32_Premultiplied)
-        img.fill(Qt.transparent)
+        img = QImage(w, h, QImage.Format.Format_ARGB32_Premultiplied)
+        img.fill(Qt.GlobalColor.transparent)
         p = QPainter(img)
-        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         path = QPainterPath()
         path.addRoundedRect(QRectF(0.5, 0.5, w - 1.0, h - 1.0), radius, radius)
         p.fillPath(path, QColor(self._fill_hex))
@@ -534,7 +534,7 @@ class LayeredRoundedShell:
             no_size = bool(wp.flags & _SWP_NOSIZE)
             if no_move and no_size:
                 return
-            host_hwnd = int(msg.hWnd)
+            host_hwnd = int(msg.hWnd or 0)
             if not host_hwnd:
                 return
             is_showing = bool(wp.flags & _SWP_SHOWWINDOW)

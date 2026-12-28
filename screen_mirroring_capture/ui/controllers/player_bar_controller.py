@@ -4,18 +4,18 @@ from __future__ import annotations
 
 import logging
 import os
-from pathlib import Path
+import subprocess
 import sys
+from pathlib import Path
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QPoint, QPointF, QSize, Qt, QTimer
-from PySide6.QtGui import QAction, QCursor, QIcon
-from PySide6.QtWidgets import QApplication, QMenu, QToolTip
+from PySide6.QtCore import QPointF, QSize, QTimer
+from PySide6.QtGui import QIcon
+from PySide6.QtWidgets import QDialog, QMenu
 
 from ...media import _make_playlist_item
-from ...services.recorder_service import DEFAULT_RECORD_TEMPLATE, RecordTask
+from ...services.recorder_service import DEFAULT_RECORD_TEMPLATE, RecordJobEvent, RecordTask
 from ...storage import (
-    IPC_MODE_QUEUE,
     _find_tool,
     _get_player_icon,
     _get_player_manual_protocol,
@@ -23,16 +23,14 @@ from ...storage import (
     _get_player_protocol,
     _load_history,
     _save_config,
-    _save_history,
+    default_videos_dir,
 )
-from ..dialogs import RecordDialog, show_notice
+from ..dialogs import RecordDialog, ask_stop_recording, show_notice
 from ..theme import (
-    ACCENT,
     ERROR,
     SUCCESS,
     TEXT_BUTTON,
     TEXT_PRIMARY,
-    WARNING,
     make_vector_icon,
     resolve_player_icon,
 )
@@ -45,15 +43,47 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 
-def _mw():
-    return sys.modules["screen_mirroring_capture.ui.main_window"]
-
-
 class PlayerBarController:
     """Coordinates player buttons, drag-reordering, playback/IPC dispatch, and FFmpeg recording."""
 
     def __init__(self, window: MainWindow) -> None:
         self._w = window
+        # Unified job-ID keyed registry for active recordings driven by RecordJobEvent.
+        self._active_jobs: dict[str, str] = {}        # job_id -> output path
+        self._output_to_job_id: dict[str, str] = {}   # output path -> job_id
+        self._banner_job_id: str = ""                 # job_id bound to the main rec_strip banner
+
+    def _register_job(self, job_id: str, output: str) -> None:
+        if not job_id:
+            return
+        self._active_jobs[job_id] = output
+        if output:
+            self._output_to_job_id[output] = job_id
+
+    def _unregister_job(self, *, job_id: str = "", output: str = "") -> str:
+        jid = job_id or (self._output_to_job_id.get(output, "") if output else "")
+        if jid:
+            old_out = self._active_jobs.pop(jid, output)
+            if old_out:
+                self._output_to_job_id.pop(old_out, None)
+        if output:
+            self._output_to_job_id.pop(output, None)
+        if jid and jid == self._banner_job_id:
+            self._banner_job_id = ""
+        elif not jid and output and self._banner_job_id and self._active_jobs.get(self._banner_job_id) == output:
+            self._banner_job_id = ""
+        return jid
+
+    def _resolve_job_id(self, target: str | None) -> str | None:
+        if not target:
+            return self._banner_job_id or next(iter(self._active_jobs), None)
+        if target in self._active_jobs:
+            return target
+        return self._output_to_job_id.get(target, target)
+
+    @property
+    def _banner_output(self) -> str:
+        return self._active_jobs.get(self._banner_job_id, "")
 
     def resolve_player_icon(self, player_entry) -> QIcon:
         w = self._w
@@ -72,7 +102,7 @@ class PlayerBarController:
         w._drag_initial_order = []
         while w._players_layout.count():
             child = w._players_layout.takeAt(0)
-            widget = child.widget()
+            widget = child.widget() if child is not None else None
             if widget is not None:
                 widget.deleteLater()
 
@@ -127,7 +157,8 @@ class PlayerBarController:
         w = self._w
         names: list[str] = []
         for i in range(w._players_layout.count()):
-            widget = w._players_layout.itemAt(i).widget()
+            item = w._players_layout.itemAt(i)
+            widget = item.widget() if item is not None else None
             if isinstance(widget, PlayerIconButton) and widget.player_name:
                 names.append(widget.player_name)
         return names
@@ -141,11 +172,12 @@ class PlayerBarController:
         w = self._w
         if btn is not w._drag_player_btn:
             return
-        btns = [
-            widget
-            for i in range(w._players_layout.count())
-            if isinstance(widget := w._players_layout.itemAt(i).widget(), PlayerIconButton)
-        ]
+        btns: list[PlayerIconButton] = []
+        for i in range(w._players_layout.count()):
+            item = w._players_layout.itemAt(i)
+            widget = item.widget() if item is not None else None
+            if isinstance(widget, PlayerIconButton):
+                btns.append(widget)
         if btn not in btns or len(btns) < 2:
             return
 
@@ -167,10 +199,10 @@ class PlayerBarController:
         clamped_y = max(min_cy, min(max_cy, ly))
 
         target_idx = 0
-        for item in btns:
-            if item is btn:
+        for pbtn in btns:
+            if pbtn is btn:
                 continue
-            g = item.geometry()
+            g = pbtn.geometry()
             if g.bottom() + 2 < clamped_y:
                 target_idx += 1
             elif g.top() - 3 <= clamped_y <= g.bottom() + 2 and g.center().x() < lx:
@@ -222,9 +254,9 @@ class PlayerBarController:
 
     def add_player_inline(self) -> None:
         w = self._w
-        dlg_cls = _mw()._PlayerEditDialog
+        dlg_cls = w.player_edit_dialog_cls()
         dlg = dlg_cls("添加播放器", parent=w)
-        if dlg.exec() == dlg_cls.Accepted and dlg.result_data:
+        if dlg.exec() == int(QDialog.DialogCode.Accepted) and dlg.result_data:
             name, path, ap, mp, icon_path = dlg.result_data
             entry = {"path": path, "protocol": ap, "manual_protocol": mp}
             if icon_path:
@@ -241,7 +273,7 @@ class PlayerBarController:
         if old_name not in players:
             return
         entry = players[old_name]
-        dlg_cls = _mw()._PlayerEditDialog
+        dlg_cls = w.player_edit_dialog_cls()
         dlg = dlg_cls(
             "编辑播放器",
             name=old_name,
@@ -251,7 +283,7 @@ class PlayerBarController:
             icon_path=_get_player_icon(entry),
             parent=w,
         )
-        if dlg.exec() == dlg_cls.Accepted and dlg.result_data:
+        if dlg.exec() == int(QDialog.DialogCode.Accepted) and dlg.result_data:
             new_name, path, ap, mp, icon_path = dlg.result_data
             updated = {"path": path, "protocol": ap, "manual_protocol": mp}
             if icon_path:
@@ -275,7 +307,7 @@ class PlayerBarController:
         players = w._config.setdefault("players", {})
         if player_name not in players:
             return
-        if not _mw().ask_yes_no(w, "删除播放器", f"确定要删除播放器「{player_name}」吗？", danger=True):
+        if not w.ask_yes_no_dialog(w, "删除播放器", f"确定要删除播放器「{player_name}」吗？", danger=True):
             return
         players.pop(player_name, None)
         if w._config.get("auto_play_player") == player_name:
@@ -311,7 +343,7 @@ class PlayerBarController:
 
     def launch_player(self, player_name: str, url: str, *, manual: bool) -> bool:
         w = self._w
-        if not (w._config.get("auto_dedupe", False) and any(i["url"] == url for i in w._playlist_urls)):
+        if not any(i["url"] == url for i in w._playlist_urls):
             self.append_to_playlist(url)
             w._capture_ctrl.refresh_stream_list()
         return w._player_service.launch(
@@ -337,12 +369,23 @@ class PlayerBarController:
         w = self._w
         w._player_service.stop_all()
 
-    def append_to_playlist(self, url: str, remark: str = "") -> dict | None:
+    def append_to_playlist(
+        self,
+        url: str,
+        remark: str = "",
+        *,
+        recorded: bool = False,
+        output: str = "",
+    ) -> dict | None:
         w = self._w
-        if not url:
+        if not url and not output:
             return None
-        cached = w._stream_info_cache.get(url)
+        cached = w._stream_info_cache.get(url) if url else None
         item = _make_playlist_item(url, remark=remark, info=cached)
+        if recorded:
+            item["recorded"] = True
+            if output:
+                item["output"] = str(output)
         w._next_queue_uid += 1
         item["uid"] = f"q:{w._next_queue_uid}"
         w._playlist_urls.append(item)
@@ -352,37 +395,48 @@ class PlayerBarController:
         w = self._w
         w._player_service.write_playlist(w._playlist_urls)
 
-    def on_record_click(self) -> None:
+    def on_record_click(self, *, duration_hint: float | None = None, host=None) -> None:
         w = self._w
         if not w._current_url:
             return
+        parent_win = host or w
         ffmpeg = _find_tool("ffmpeg")
         if not ffmpeg:
-            show_notice(w, "未找到 ffmpeg", "录制功能需要 ffmpeg，请将其放入 PATH 或播放器同目录", kind="error")
+            show_notice(parent_win, "未找到 ffmpeg", "录制功能需要 ffmpeg，请将其放入 PATH 或播放器同目录", kind="error")
             return
-        save_dir = w._config.get("save_dir", "") or str(Path.home() / "Videos")
+        save_dir = (w._config.get("save_dir") or "").strip() or default_videos_dir()
         tpl = str(w._config.get("record_filename_template", "") or DEFAULT_RECORD_TEMPLATE)
         cached_info = w._stream_info_cache.get(w._current_url) or {}
         resolution = str(cached_info.get("resolution", "") or "")
         proto = "hls" if ".m3u8" in w._current_url.lower() else (
             "flv" if ".flv" in w._current_url.lower() else "http"
         )
+        effective_duration = (
+            w._stream_duration
+            or (float(cached_info["duration_sec"]) if cached_info.get("duration_sec") else None)
+            or (float(duration_hint) if (duration_hint and duration_hint > 0) else None)
+        )
         dlg = RecordDialog(
-            w,
+            parent_win,
             w._current_url,
             save_dir,
-            w._stream_duration,
+            effective_duration,
             template=tpl,
             remark=w._current_remark,
             resolution=resolution,
             proto=proto,
             is_recording=w._recording,
         )
-        if dlg.exec() == RecordDialog.Accepted and dlg.result_tuple:
+        if dlg.exec() == int(QDialog.DialogCode.Accepted) and dlg.result_tuple:
             if dlg.selected_template and dlg.selected_template != w._config.get("record_filename_template"):
                 w._config["record_filename_template"] = dlg.selected_template
                 _save_config(w._config)
             rec_url, output, duration = dlg.result_tuple
+            try:
+                Path(output).parent.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                show_notice(parent_win, "无法创建保存目录", f"无法创建录制目录：{exc}", kind="error")
+                return
             if w._recording:
                 task = RecordTask(
                     url=rec_url,
@@ -394,109 +448,348 @@ class PlayerBarController:
                 started = w._recorder_service.enqueue(
                     task,
                     on_progress=lambda text, pct: w._bridge.recordProgress.emit(text, pct),
+                    on_job_progress=lambda out, text, pct: w._bridge.recordJobProgress.emit(out, text, pct),
                     on_finished=lambda ok, msg, out: w._bridge.recordFinished.emit(ok, msg, out),
                     on_next_started=lambda next_task: w._bridge.recordQueueStarted.emit(next_task),
-                    popen_fn=_mw().subprocess.Popen,
+                    on_job_event=lambda ev: w._bridge.recordJobEvent.emit(ev),
+                    popen_fn=subprocess.Popen,
                 )
                 if not started:
                     q_size = w._recorder_service.queue_size
-                    cur_text = w._lbl_rec_info.text()
-                    base_text = cur_text.split("（待录 ")[0].split(" · 待录 ")[0]
-                    if base_text:
-                        w._lbl_rec_info.setText(f"{base_text}（待录 {q_size} 项）")
+                    w._capture_ctrl.refresh_stream_list()
                     w._toast.show_message(f"已加入录制队列（待录 {q_size} 项）")
                 else:
-                    self._show_recording_strip(output, duration)
+                    self._bind_started_job(task.job_id, task.output, task.duration)
             else:
                 w._start_recording(rec_url, output, duration, ffmpeg)
 
-    def _show_recording_strip(self, output: str, duration: float | None) -> None:
+    def _bind_started_job(self, job_id: str, output: str, duration: float | None) -> None:
         w = self._w
+        self._register_job(job_id, output)
+        if not self._banner_job_id or self._banner_job_id == job_id:
+            self._show_recording_strip(output, duration, job_id=job_id)
+        else:
+            w._stream_list.upsert_extra_active_job(output, duration)
+            w._stream_list.set_recording_active(True)
+            w._stream_list.switch_to_tab("recorded")
+            w._capture_ctrl.refresh_stream_list()
+
+    def _show_recording_strip(self, output: str, duration: float | None, *, job_id: str = "") -> None:
+        w = self._w
+        effective_id = job_id or self._output_to_job_id.get(output) or output
+        self._register_job(effective_id, output)
+        self._banner_job_id = effective_id
         has_url = bool(w._current_url)
-        w._btn_record.setEnabled(has_url)
-        w._btn_record.setToolTip("加入录制队列（当前录制完成后自动接续）")
         w._lbl_stream_info.set_record_enabled(has_url)
         w._btn_open_rec_dir.setVisible(False)
+        w._btn_pause_rec.set_glyph("pause")
+        w._btn_pause_rec.setToolTip("暂停录制")
+        w._btn_pause_rec.setVisible(True)
         w._btn_stop_rec.setVisible(True)
+        w._stream_list.btn_dismiss_rec.setVisible(False)
+        w._stream_list.set_rec_status_style("active")
         w._rec_progress.setRange(0, 100 if (duration and duration > 0) else 0)
         w._rec_progress.setValue(0)
+        w._lbl_rec_name.setText(Path(output).name)
+        w._lbl_rec_name.setToolTip(str(output))
         w._lbl_rec_info.setStyleSheet(f"color: {TEXT_PRIMARY}; background: transparent;")
-        q_suffix = f"（待录 {w._recorder_service.queue_size} 项）" if w._recorder_service.queue_size > 0 else ""
-        w._lbl_rec_info.setText(f"正在录制 → {Path(output).name}{q_suffix}")
-        w._rec_strip.setVisible(True)
+        w._lbl_rec_info.setText("准备录制…")
+        w._lbl_rec_info.setToolTip(str(output))
+        w._stream_list.set_recording_active(True)
+        w._stream_list.set_rec_strip_active(True)
+        w._stream_list.switch_to_tab("recorded")
+        w._capture_ctrl.refresh_stream_list()
         w._dock_manager.sync_splitter_top_floor(enforce_sizes=True)
 
     def on_record_queue_started(self, task: object) -> None:
         if isinstance(task, RecordTask):
-            self._show_recording_strip(task.output, task.duration)
+            self._bind_started_job(task.job_id, task.output, task.duration)
 
     def start_recording(self, url: str, output: str, duration: float | None, ffmpeg: str) -> None:
         w = self._w
         self._show_recording_strip(output, duration)
 
         try:
-            w._recorder_service.start(
+            job_id = w._recorder_service.start(
                 url,
                 output,
                 duration,
                 ffmpeg,
                 on_progress=lambda text, pct: w._bridge.recordProgress.emit(text, pct),
+                on_job_progress=lambda out, text, pct: w._bridge.recordJobProgress.emit(out, text, pct),
                 on_finished=lambda ok, msg, out: w._bridge.recordFinished.emit(ok, msg, out),
-                popen_fn=_mw().subprocess.Popen,
+                on_job_event=lambda ev: w._bridge.recordJobEvent.emit(ev),
+                popen_fn=subprocess.Popen,
+                remark=w._current_remark,
             )
+            # Re-key banner from provisional output key to the real immutable job_id.
+            actual_out = w._recorder_service.last_output_path or output
+            self._unregister_job(output=output)
+            self._register_job(job_id, actual_out)
+            self._banner_job_id = job_id
         except OSError as exc:
-            w._btn_record.setEnabled(bool(w._current_url))
+            self._unregister_job(output=output)
             w._lbl_stream_info.set_record_enabled(bool(w._current_url))
-            w._rec_strip.setVisible(False)
+            w._stream_list.set_rec_strip_active(False)
             w._dock_manager.sync_splitter_top_floor(enforce_sizes=True)
             show_notice(w, "录制失败", f"无法创建输出目录：{exc}", kind="error")
 
-    def on_record_progress(self, text: str, pct: int) -> None:
+    def _apply_banner_progress(self, text: str, pct: int) -> None:
         w = self._w
-        q_size = w._recorder_service.queue_size
-        w._lbl_rec_info.setText(f"{text} · 待录 {q_size} 项" if q_size > 0 else text)
+        w._lbl_rec_info.setText(text)
         if pct >= 0:
             w._rec_progress.setRange(0, 100)
             w._rec_progress.setValue(pct)
 
-    def on_record_finished(self, ok: bool, msg: str, _output: str) -> None:
+    def on_record_job_event(self, event: object) -> None:
+        """Unified RecordJobEvent handler keyed by immutable job_id."""
+        if not isinstance(event, RecordJobEvent):
+            return
         w = self._w
+        jid = event.job_id
+        out = event.output
+        if event.state == "started":
+            self._register_job(jid, out)
+            if not self._banner_job_id:
+                self._banner_job_id = jid
+        elif event.state == "queued":
+            w._capture_ctrl.refresh_stream_list()
+        elif event.state == "progress":
+            self._register_job(jid, out)
+            if jid == self._banner_job_id:
+                self._apply_banner_progress(event.text, event.pct)
+            elif out and w._stream_list.has_extra_active_job(out):
+                w._stream_list.update_extra_active_progress(out, event.text, event.pct)
+            elif not self._banner_job_id:
+                self._banner_job_id = jid
+                self._apply_banner_progress(event.text, event.pct)
+        elif event.state == "paused":
+            if out and w._stream_list.has_extra_active_job(out):
+                w._stream_list.set_extra_active_paused(out, True)
+            elif jid == self._banner_job_id:
+                w._btn_pause_rec.set_glyph("play")
+                w._btn_pause_rec.setToolTip("继续录制")
+                w._stream_list.set_rec_status_style("paused")
+        elif event.state == "resumed":
+            if out and w._stream_list.has_extra_active_job(out):
+                w._stream_list.set_extra_active_paused(out, False)
+            elif jid == self._banner_job_id:
+                w._btn_pause_rec.set_glyph("pause")
+                w._btn_pause_rec.setToolTip("暂停录制")
+                w._stream_list.set_rec_status_style("active")
+        elif event.state == "finalizing":
+            if out and w._stream_list.has_extra_active_job(out):
+                w._stream_list.set_extra_active_info(out, event.text or "正在封装文件…")
+            elif jid == self._banner_job_id:
+                w._lbl_rec_info.setText(event.text or "正在封装文件…")
+        elif event.state == "finished":
+            if jid != self._banner_job_id:
+                self._unregister_job(job_id=jid, output=out)
+
+    def on_record_progress(self, text: str, pct: int) -> None:
+        if not self._banner_job_id:
+            return
+        self._apply_banner_progress(text, pct)
+
+    def on_record_job_progress(self, output: str, text: str, pct: int) -> None:
+        w = self._w
+        jid = self._output_to_job_id.get(output, "")
+        if w._stream_list.has_extra_active_job(output):
+            w._stream_list.update_extra_active_progress(output, text, pct)
+            return
+        if self._banner_job_id and (jid == self._banner_job_id or output == self._banner_output):
+            self._apply_banner_progress(text, pct)
+            return
+        if not self._banner_job_id:
+            self._register_job(jid or output, output)
+            self._banner_job_id = jid or output
+            self._apply_banner_progress(text, pct)
+
+    def on_record_finished(self, ok: bool, msg: str, output: str) -> None:
+        w = self._w
+        is_extra = w._stream_list.has_extra_active_job(output)
+        if is_extra:
+            self._unregister_job(output=output)
+            w._stream_list.remove_extra_active_job(output)
+            still_recording = w._recorder_service.is_recording
+            w._stream_list.set_recording_active(still_recording)
+            w._history_records = _load_history()
+            w._capture_ctrl.refresh_stream_list()
+            w._sync_hero_state()
+            if ok and msg.startswith("已停止并删除"):
+                w._toast.show_message("已停止录制并删除文件")
+            else:
+                w._toast.show_message("录制已完成" if ok else "录制失败")
+            return
+
+        if output:
+            self._unregister_job(output=output)
+        else:
+            self._unregister_job(job_id=self._banner_job_id)
+        w._btn_pause_rec.set_glyph("pause")
+        w._btn_pause_rec.setToolTip("暂停录制")
+        w._btn_pause_rec.setVisible(False)
         w._btn_stop_rec.setVisible(False)
         w._btn_open_rec_dir.setVisible(ok)
+        w._stream_list.btn_dismiss_rec.setVisible(not ok)
+        w._stream_list.set_rec_status_style("ok" if ok else "error")
         w._rec_progress.setRange(0, 100)
         w._rec_progress.setValue(100 if ok else 0)
         w._lbl_rec_info.setText(msg)
+        w._lbl_rec_info.setToolTip(msg)
         w._lbl_rec_info.setStyleSheet(f"color: {SUCCESS if ok else ERROR}; background: transparent;")
+        # Completed recordings appear directly as standard cards in the "录制" list;
+        # keep the banner only when a recording failed so the error remains visible.
+        still_recording = w._recorder_service.is_recording
+        w._stream_list.set_recording_active(still_recording)
+        w._stream_list.set_rec_strip_active(not ok)
         w._history_records = _load_history()
         w._capture_ctrl.refresh_stream_list()
         w._sync_hero_state()
-        w._toast.show_message("录制已完成" if ok else "录制失败")
+        if ok and msg.startswith("已停止并删除"):
+            w._toast.show_message("已停止录制并删除文件")
+        else:
+            w._toast.show_message("录制已完成" if ok else "录制失败")
 
-    def stop_recording(self) -> None:
+    def cancel_pending_recording(self, output: str) -> None:
         w = self._w
+        removed = w._recorder_service.cancel_pending(output)
+        if removed is not None:
+            w._capture_ctrl.refresh_stream_list()
+            w._toast.show_message(f"已取消待录：{Path(removed.output).name}")
+
+    def toggle_pause_recording(self, output: str | None = None) -> None:
+        w = self._w
+        target_id = self._resolve_job_id(output)
+        paused = w._recorder_service.toggle_pause(target_id)
+        if paused is None:
+            w._toast.show_message("当前录制暂不支持暂停")
+            return
+        target_out = output or (self._active_jobs.get(target_id, "") if target_id else "")
+        if target_out and w._stream_list.has_extra_active_job(target_out):
+            w._stream_list.set_extra_active_paused(target_out, paused)
+            w._toast.show_message("已暂停录制" if paused else "已继续录制")
+            return
+        if paused:
+            w._btn_pause_rec.set_glyph("play")
+            w._btn_pause_rec.setToolTip("继续录制")
+            w._stream_list.set_rec_status_style("paused")
+            cur = w._lbl_rec_info.text()
+            if cur.startswith("录制中"):
+                w._lbl_rec_info.setText("已暂停" + cur[len("录制中") :])
+            elif not cur.startswith("已暂停"):
+                w._lbl_rec_info.setText(f"已暂停 · {cur}" if cur else "已暂停")
+            w._toast.show_message("已暂停录制")
+        else:
+            w._btn_pause_rec.set_glyph("pause")
+            w._btn_pause_rec.setToolTip("暂停录制")
+            w._stream_list.set_rec_status_style("active")
+            cur = w._lbl_rec_info.text()
+            if cur.startswith("已暂停"):
+                w._lbl_rec_info.setText("录制中" + cur[len("已暂停") :])
+            w._toast.show_message("已继续录制")
+
+    def stop_recording(self, output: str | None = None) -> None:
+        w = self._w
+        target_id = self._resolve_job_id(output)
+        target_out = output or (self._active_jobs.get(target_id, "") if target_id else "")
         had_queue = w._recorder_service.queue_size
-        if w._recorder_service.stop_async(clear_queue=True):
-            w._lbl_rec_info.setText(
-                "正在停止录制并清空待录队列…" if had_queue > 0 else "正在停止录制并封装文件…"
+        name_src = target_out or w._recorder_service.last_output_path
+        out_name = Path(name_src).name if name_src else ""
+        host = w._stream_list.window() or w
+        confirmed, delete_file = ask_stop_recording(host, out_name, pending_count=had_queue)
+        if not confirmed:
+            return
+        if output:
+            stopped = w._recorder_service.stop_async(
+                clear_queue=False,
+                delete_file=delete_file,
+                output=target_id or output,
             )
+        else:
+            stopped = w._recorder_service.stop_async(clear_queue=False, delete_file=delete_file)
+        if stopped:
+            text = (
+                "正在停止录制并删除文件…"
+                if delete_file
+                else (
+                    "正在停止当前录制，完成后将自动开始下一项…"
+                    if had_queue > 0
+                    else "正在停止录制并封装文件…"
+                )
+            )
+            if target_out and w._stream_list.has_extra_active_job(target_out):
+                w._stream_list.set_extra_active_info(target_out, text)
+            else:
+                w._lbl_rec_info.setText(text)
+
+    def _reveal_recorded_path(self, raw_path: str) -> bool:
+        if not raw_path:
+            return False
+        p = Path(raw_path)
+        if sys.platform == "win32":
+            if p.exists():
+                subprocess.Popen(["explorer", "/select,", str(p)])
+                return True
+            if p.parent.is_dir():
+                os.startfile(str(p.parent))
+                return True
+            return False
+        if sys.platform == "darwin":
+            if p.exists():
+                subprocess.Popen(["open", "-R", str(p)])
+                return True
+            if p.parent.is_dir():
+                subprocess.Popen(["open", str(p.parent)])
+                return True
+            return False
+        target = p.parent if p.parent.is_dir() else (p if p.is_dir() else None)
+        if target is not None:
+            subprocess.Popen(["xdg-open", str(target)])
+            return True
+        return False
+
+    @staticmethod
+    def _open_directory(folder: Path) -> bool:
+        if not folder.is_dir():
+            return False
+        if sys.platform == "win32":
+            os.startfile(str(folder))
+            return True
+        if sys.platform == "darwin":
+            subprocess.Popen(["open", str(folder)])
+            return True
+        subprocess.Popen(["xdg-open", str(folder)])
+        return True
 
     def open_recorded_folder(self) -> None:
         w = self._w
-        last_path = w._recorder_service.last_output_path
-        if not last_path:
+        if self._reveal_recorded_path(w._recorder_service.last_output_path):
             return
-        p = Path(last_path)
-        if _mw().sys.platform == "win32":
-            if p.exists():
-                _mw().subprocess.Popen(["explorer", "/select,", str(p)])
-            elif p.parent.is_dir():
-                os.startfile(str(p.parent))  # type: ignore[attr-defined]
-        elif _mw().sys.platform == "darwin":
-            if p.exists():
-                _mw().subprocess.Popen(["open", "-R", str(p)])
-            elif p.parent.is_dir():
-                _mw().subprocess.Popen(["open", str(p.parent)])
+        folder = Path(w._effective_save_dir())
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        self._open_directory(folder)
+
+    def open_recorded_item(self, item: dict) -> None:
+        w = self._w
+        out_path = str(item.get("output") or "").strip()
+        if not out_path:
+            w._toast.show_message("未记录本地文件路径")
+            return
+        p = Path(out_path)
+        try:
+            exists = p.is_file()
+        except OSError:
+            exists = False
+        if exists:
+            if not self._reveal_recorded_path(out_path):
+                w._toast.show_message("无法打开文件所在目录")
+            return
+        w._capture_ctrl.refresh_stream_list()
+        if self._reveal_recorded_path(out_path):
+            w._toast.show_message("本地文件已删除或移动，已打开所在目录")
         else:
-            target = p.parent if p.parent.is_dir() else (p if p.is_dir() else None)
-            if target is not None:
-                _mw().subprocess.Popen(["xdg-open", str(target)])
+            w._toast.show_message("本地文件已删除或移动，原目录也不存在")

@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import time
 
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -13,15 +13,14 @@ from PySide6.QtGui import (
     QIcon,
     QMouseEvent,
     QPainter,
-    QPainterPath,
     QPen,
+    QPixmap,
     QPolygonF,
 )
 from PySide6.QtWidgets import QAbstractButton, QPushButton, QWidget
 
 from ..theme import (
     ACCENT,
-    ACCENT_BORDER,
     ACCENT_HOVER,
     ACCENT_SOFT,
     BG_CARD,
@@ -36,12 +35,12 @@ from ..theme import (
     RADIUS_SM,
     TEXT_BUTTON,
     TEXT_DISABLED,
-    TEXT_MUTED,
     TEXT_PRIMARY,
     WARNING,
     draw_vector_icon,
     ui_font,
 )
+
 
 def _now_ms() -> float:
     return time.monotonic() * 1000.0
@@ -81,8 +80,8 @@ class StartButton(QAbstractButton):
         self._split_right = split_right
         self._continuous = bool(continuous)
         self.setFixedSize(width or size, height or size)
-        self.setFocusPolicy(Qt.NoFocus)
-        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
 
         self._mode = "idle"
         self._mode_start = _now_ms()
@@ -170,11 +169,11 @@ class StartButton(QAbstractButton):
         super().leaveEvent(event)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
-        if event.button() == Qt.RightButton:
+        if event.button() == Qt.MouseButton.RightButton:
             self.rightClicked.emit(event.globalPosition())
             event.accept()
             return
-        if event.button() == Qt.LeftButton:
+        if event.button() == Qt.MouseButton.LeftButton:
             self._pressed = True
             self.update()
         super().mousePressEvent(event)
@@ -205,7 +204,7 @@ class StartButton(QAbstractButton):
 
     def paintEvent(self, _event) -> None:
         p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
         if self._label_mode:
             self._paint_label_button(p)
@@ -240,9 +239,9 @@ class StartButton(QAbstractButton):
             arc_r = self.width() * 0.28
             arc_rect = QRectF(cx - arc_r, cy - arc_r, arc_r * 2, arc_r * 2)
             angle = -((elapsed % self.SPIN_PERIOD_MS) / self.SPIN_PERIOD_MS) * 360.0
-            pen = QPen(ink, 2.2, Qt.SolidLine, Qt.RoundCap)
+            pen = QPen(ink, 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
             p.setPen(pen)
-            p.setBrush(Qt.NoBrush)
+            p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawArc(arc_rect, int(angle * 16), -240 * 16)
             return
 
@@ -263,8 +262,8 @@ class StartButton(QAbstractButton):
                 ])
                 hc = QColor(ink)
                 hc.setAlpha(halo_alpha)
-                p.setPen(QPen(hc, 1.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-                p.setBrush(Qt.NoBrush)
+                p.setPen(QPen(hc, 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+                p.setBrush(Qt.BrushStyle.NoBrush)
                 p.drawPolygon(halo_tri)
 
             tri = QPolygonF([
@@ -272,7 +271,7 @@ class StartButton(QAbstractButton):
                 QPointF(cx + r * 0.98, cy),
                 QPointF(cx - r * 0.58, cy + r * 0.88),
             ])
-            p.setPen(Qt.NoPen)
+            p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QBrush(ink))
             p.drawPolygon(tri)
 
@@ -285,10 +284,10 @@ class StartButton(QAbstractButton):
                 hc = QColor(ink)
                 hc.setAlpha(halo_alpha)
                 p.setPen(QPen(hc, 1.6))
-                p.setBrush(Qt.NoBrush)
+                p.setBrush(Qt.BrushStyle.NoBrush)
                 p.drawRoundedRect(QRectF(cx - hr, cy - hr, hr * 2, hr * 2), 4.0, 4.0)
 
-            p.setPen(Qt.NoPen)
+            p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QBrush(ink))
             p.drawRoundedRect(QRectF(cx - r, cy - r, r * 2, r * 2), 3.0, 3.0)
 
@@ -337,8 +336,8 @@ class StartButton(QAbstractButton):
             arc_r = inner_r * 0.44
             arc_rect = QRectF(cx - arc_r, icy - arc_r, arc_r * 2.0, arc_r * 2.0)
             angle = -((elapsed % self.SPIN_PERIOD_MS) / self.SPIN_PERIOD_MS) * 360.0
-            p.setPen(QPen(icon_color, 2.0, Qt.SolidLine, Qt.RoundCap))
-            p.setBrush(Qt.NoBrush)
+            p.setPen(QPen(icon_color, 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawArc(arc_rect, int(angle * 16), -230 * 16)
         elif self._mode == "idle":
             if self._continuous:
@@ -348,15 +347,15 @@ class StartButton(QAbstractButton):
                 angle = -((elapsed % self.LOOP_IDLE_PERIOD_MS) / self.LOOP_IDLE_PERIOD_MS) * 360.0
                 arc_color = QColor(icon_color)
                 arc_color.setAlpha(155 if self.isEnabled() else 80)
-                p.setPen(QPen(arc_color, 1.5, Qt.SolidLine, Qt.RoundCap))
-                p.setBrush(Qt.NoBrush)
+                p.setPen(QPen(arc_color, 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                p.setBrush(Qt.BrushStyle.NoBrush)
                 p.drawArc(loop_rect, int(angle * 16), -115 * 16)
                 p.drawArc(loop_rect, int((angle + 180.0) * 16), -115 * 16)
                 # Subtle leading dots on the two orbital arcs
                 if self.isEnabled():
                     dot_c = QColor(icon_color)
                     dot_c.setAlpha(200)
-                    p.setPen(Qt.NoPen)
+                    p.setPen(Qt.PenStyle.NoPen)
                     p.setBrush(dot_c)
                     for deg in (angle - 115.0, angle + 65.0):
                         rad = math.radians(deg)
@@ -370,7 +369,7 @@ class StartButton(QAbstractButton):
                     ring = QColor(icon_color)
                     ring.setAlpha(45)
                     p.setPen(QPen(ring, 1.2))
-                    p.setBrush(Qt.NoBrush)
+                    p.setBrush(Qt.BrushStyle.NoBrush)
                     p.drawEllipse(QPointF(cx, icy), inner_r - 2.5, inner_r - 2.5)
                 r = inner_r * 0.39
             ox = cx + 1.3  # optical centering shift for right-pointing triangle
@@ -379,7 +378,7 @@ class StartButton(QAbstractButton):
                 QPointF(ox + r * 0.92, icy),
                 QPointF(ox - r * 0.68, icy + r * 0.92),
             ])
-            p.setPen(QPen(icon_color, 1.4, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            p.setPen(QPen(icon_color, 1.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
             p.setBrush(icon_color)
             p.drawPolygon(tri)
         else:  # running
@@ -391,8 +390,8 @@ class StartButton(QAbstractButton):
                     angle = -((elapsed % self.LOOP_RUN_PERIOD_MS) / self.LOOP_RUN_PERIOD_MS) * 360.0
                     arc_c = QColor(icon_color)
                     arc_c.setAlpha(175)
-                    p.setPen(QPen(arc_c, 1.7, Qt.SolidLine, Qt.RoundCap))
-                    p.setBrush(Qt.NoBrush)
+                    p.setPen(QPen(arc_c, 1.7, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                    p.setBrush(Qt.BrushStyle.NoBrush)
                     p.drawArc(loop_rect, int(angle * 16), -110 * 16)
                     p.drawArc(loop_rect, int((angle + 180.0) * 16), -110 * 16)
 
@@ -410,10 +409,10 @@ class StartButton(QAbstractButton):
                     hc = QColor(icon_color)
                     hc.setAlpha(int((1.0 - phase) * 90))
                     p.setPen(QPen(hc, 1.4))
-                    p.setBrush(Qt.NoBrush)
+                    p.setBrush(Qt.BrushStyle.NoBrush)
                     p.drawEllipse(QPointF(cx, icy), hr, hr)
                 r = inner_r * 0.31
-            p.setPen(Qt.NoPen)
+            p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(icon_color)
             p.drawRoundedRect(QRectF(cx - r, icy - r, r * 2.0, r * 2.0), 2.6, 2.6)
 
@@ -449,12 +448,24 @@ class IconButton(QAbstractButton):
         self._spin_timer.timeout.connect(self._on_spin_tick)
 
         self.setFixedSize(size, size)
-        self.setFocusPolicy(Qt.NoFocus)
-        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
 
     def set_glyph(self, glyph: str) -> None:
         if self._glyph != glyph:
             self._glyph = glyph
+            self.update()
+
+    def set_color(self, color: str | QColor) -> None:
+        c = color if isinstance(color, QColor) else QColor(color)
+        if self._color != c:
+            self._color = c
+            self.update()
+
+    def set_hover_color(self, color: str | QColor) -> None:
+        c = color if isinstance(color, QColor) else QColor(color)
+        if self._hover_color != c:
+            self._hover_color = c
             self.update()
 
     def set_badge(self, count: int) -> None:
@@ -491,13 +502,13 @@ class IconButton(QAbstractButton):
         super().leaveEvent(event)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
-        if event.button() == Qt.LeftButton:
+        if event.button() == Qt.MouseButton.LeftButton:
             self._pressed = True
             self.update()
         super().mousePressEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
-        if event.button() == Qt.RightButton and self.isEnabled():
+        if event.button() == Qt.MouseButton.RightButton and self.isEnabled():
             if self.rect().contains(event.position().toPoint()):
                 self.rightClicked.emit()
             event.accept()
@@ -508,11 +519,11 @@ class IconButton(QAbstractButton):
 
     def paintEvent(self, _event) -> None:
         p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
         if self.isEnabled() and (self._hovered or self._pressed):
             bg = QColor(0, 0, 0, 26 if self._pressed else 14)
-            p.setPen(Qt.NoPen)
+            p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(bg)
             p.drawRoundedRect(QRectF(1.0, 1.0, self.width() - 2.0, self.height() - 2.0), RADIUS - 2, RADIUS - 2)
 
@@ -537,11 +548,11 @@ class IconButton(QAbstractButton):
             bw = max(12, fm.horizontalAdvance(txt) + 6)
             bh = 12
             brect = QRectF(self.width() - bw - 1, 1, bw, bh)
-            p.setPen(Qt.NoPen)
+            p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QColor(ACCENT))
             p.drawRoundedRect(brect, bh / 2.0, bh / 2.0)
             p.setPen(QColor("#FFFFFF"))
-            p.drawText(brect, Qt.AlignCenter, txt)
+            p.drawText(brect, Qt.AlignmentFlag.AlignCenter, txt)
 
 
 class RoundButton(QPushButton):
@@ -562,8 +573,8 @@ class RoundButton(QPushButton):
         self._variant = variant
         self._dot_color = dot_color
         self.setFixedHeight(height)
-        self.setFocusPolicy(Qt.NoFocus)
-        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
         self._apply_style()
 
     def set_variant(self, variant: str) -> None:
@@ -577,7 +588,7 @@ class RoundButton(QPushButton):
             self._apply_style()
             self.update()
 
-    def setIcon(self, icon: QIcon) -> None:  # noqa: N802
+    def setIcon(self, icon: QIcon | QPixmap) -> None:  # noqa: N802
         super().setIcon(icon)
         self._apply_style()
 
@@ -630,7 +641,7 @@ class RoundButton(QPushButton):
             )
 
     def mouseReleaseEvent(self, event) -> None:
-        if event.button() == Qt.RightButton and self.isEnabled():
+        if event.button() == Qt.MouseButton.RightButton and self.isEnabled():
             if self.rect().contains(event.position().toPoint()):
                 self.rightClicked.emit()
             event.accept()
@@ -641,8 +652,8 @@ class RoundButton(QPushButton):
         super().paintEvent(event)
         if self._dot_color:
             p = QPainter(self)
-            p.setRenderHint(QPainter.Antialiasing, True)
-            p.setPen(Qt.NoPen)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            p.setPen(Qt.PenStyle.NoPen)
             c = QColor(self._dot_color if self.isEnabled() else TEXT_DISABLED)
             p.setBrush(c)
             p.drawEllipse(QPointF(10.0, self.height() / 2.0), 3.0, 3.0)
@@ -661,8 +672,8 @@ class ProtocolChip(QAbstractButton):
         self._show_mic = False
         self._hovered = False
         self.setFixedHeight(20)
-        self.setFocusPolicy(Qt.NoFocus)
-        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
         self._recalc_width()
 
     @property
@@ -701,7 +712,7 @@ class ProtocolChip(QAbstractButton):
         super().leaveEvent(event)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
-        if event.button() == Qt.RightButton:
+        if event.button() == Qt.MouseButton.RightButton:
             self.rightClicked.emit(event.globalPosition())
             event.accept()
             return
@@ -709,7 +720,7 @@ class ProtocolChip(QAbstractButton):
 
     def paintEvent(self, _event) -> None:
         p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
 
         if self._active:
@@ -718,23 +729,23 @@ class ProtocolChip(QAbstractButton):
                 border = QColor("#8ABCEB" if self._hovered else "#C2D7EE")
                 fg = QColor(ACCENT)
             else:
-                bg = QColor("#F4F6F9")
-                border = QColor("#DCE2EA")
-                fg = QColor(TEXT_DISABLED)
+                bg = QColor("#DFECF9")
+                border = QColor("#8EB4D8")
+                fg = QColor("#356CA3")
             p.setPen(QPen(border, 1.0))
             p.setBrush(bg)
             p.drawRoundedRect(rect, 4.5, 4.5)
         else:
             if self._hovered and self.isEnabled():
-                p.setPen(Qt.NoPen)
+                p.setPen(Qt.PenStyle.NoPen)
                 p.setBrush(QColor("#E6EAF0"))
                 p.drawRoundedRect(rect, 4.5, 4.5)
-            fg = QColor(TEXT_DISABLED if not self.isEnabled() else "#646C79")
+            fg = QColor("#A6AEBA" if not self.isEnabled() else "#646C79")
 
         p.setFont(ui_font(8.3, bold=self._active))
         p.setPen(fg)
         text_rect = QRectF(0, 0, self.width() - (13 if self._show_mic else 0), self.height())
-        p.drawText(text_rect, Qt.AlignCenter, self._label)
+        p.drawText(text_rect, Qt.AlignmentFlag.AlignCenter, self._label)
 
         if self._show_mic:
             mic_box = QRectF(self.width() - 15, (self.height() - 10) / 2.0, 10, 10)
@@ -757,8 +768,8 @@ class ToggleSwitch(QAbstractButton):
         self._hovered = False
         self.setCheckable(True)
         self.setChecked(checked)
-        self.setFocusPolicy(Qt.NoFocus)
-        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
         if label:
             fm = QFontMetrics(ui_font(8.3, bold=True))
             tw = fm.horizontalAdvance(label)
@@ -782,11 +793,11 @@ class ToggleSwitch(QAbstractButton):
 
     def paintEvent(self, _event) -> None:
         p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         on = self.isChecked()
 
         if self._label and self._hovered and self.isEnabled():
-            p.setPen(Qt.NoPen)
+            p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QColor("#F1F5FA"))
             p.drawRoundedRect(QRectF(0.0, 0.0, self.width(), self.height()), RADIUS_SM, RADIUS_SM)
 
@@ -813,7 +824,7 @@ class ToggleSwitch(QAbstractButton):
             track = QColor("#B4BCC8" if self._hovered else "#C5CBD4")
 
         radius = self._track_h / 2.0
-        p.setPen(Qt.NoPen)
+        p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(track)
         p.drawRoundedRect(QRectF(tx, ty_track, self._track_w, self._track_h), radius, radius)
 

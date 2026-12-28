@@ -14,8 +14,10 @@ except ImportError:  # pragma: no cover
 
 from PySide6.QtCore import QObject, QSize, Qt, Signal
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QFileDialog,
+    QFrame,
     QGridLayout,
     QHBoxLayout,
     QLabel,
@@ -58,7 +60,6 @@ from .theme import (
     ui_font,
     wrap_url_lines,
 )
-
 
 _WIN_INVALID_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _WIN_RESERVED_NAMES = frozenset(
@@ -116,7 +117,97 @@ def ask_yes_no(parent: QWidget | None, title: str, message: str, *, danger: bool
     lay.addLayout(row)
 
     dlg.adjustSize()
-    return dlg.exec() == FramelessDialog.Accepted
+    return dlg.exec() == FramelessDialog.DialogCode.Accepted
+
+
+def ask_stop_recording(
+    parent: QWidget | None,
+    filename: str = "",
+    *,
+    pending_count: int = 0,
+) -> tuple[bool, bool]:
+    """Ask user to confirm stopping the active recording and optionally deleting the file.
+
+    Returns ``(confirmed, delete_file)``.
+    """
+    dlg = FramelessDialog("停止录制", parent, resizable=False)
+    lay = QVBoxLayout(dlg.body_widget)
+    lay.setContentsMargins(16, 12, 16, 14)
+    lay.setSpacing(12)
+
+    name_part = f"「{filename}」" if filename else "当前视频"
+    msg = f"确认停止录制{name_part}吗？"
+    if pending_count > 0:
+        msg += f"\n待录队列中的 {pending_count} 项任务不受影响，将在停止后自动继续。"
+    lbl = QLabel(msg, dlg.body_widget)
+    lbl.setWordWrap(True)
+    lbl.setMaximumWidth(360)
+    lbl.setFont(ui_font(9.0))
+    lay.addWidget(lbl)
+
+    chk_delete = QCheckBox("同时删除已录制的本地文件", dlg.body_widget)
+    chk_delete.setFont(ui_font(8.5))
+    chk_delete.setChecked(True)
+    lay.addWidget(chk_delete)
+
+    row = QHBoxLayout()
+    row.addStretch(1)
+    btn_no = RoundButton("取消", parent=dlg.body_widget)
+    btn_yes = RoundButton("停止录制", variant="danger", parent=dlg.body_widget)
+    btn_no.clicked.connect(dlg.reject)
+    btn_yes.clicked.connect(dlg.accept)
+    row.addWidget(btn_no)
+    row.addWidget(btn_yes)
+    lay.addLayout(row)
+
+    dlg.adjustSize()
+    confirmed = dlg.exec() == FramelessDialog.DialogCode.Accepted
+    return confirmed, (chk_delete.isChecked() if confirmed else False)
+
+
+def ask_delete_recorded_item(
+    parent: QWidget | None,
+    filename: str = "",
+    *,
+    local_exists: bool = False,
+) -> tuple[bool, bool]:
+    """Ask user to confirm deleting a recorded entry and optionally its local file.
+
+    Returns ``(confirmed, delete_file)`` with local-file deletion checked by default.
+    """
+    dlg = FramelessDialog("删除录制记录", parent, resizable=False)
+    lay = QVBoxLayout(dlg.body_widget)
+    lay.setContentsMargins(16, 12, 16, 14)
+    lay.setSpacing(12)
+
+    name_part = f"「{filename}」" if filename else "这条录制记录"
+    lbl = QLabel(f"确定要删除{name_part}吗？", dlg.body_widget)
+    lbl.setWordWrap(True)
+    lbl.setMaximumWidth(360)
+    lbl.setFont(ui_font(9.0))
+    lay.addWidget(lbl)
+
+    chk_delete: QCheckBox | None = None
+    if local_exists:
+        chk_delete = QCheckBox("同时删除本地录制文件", dlg.body_widget)
+        chk_delete.setFont(ui_font(8.5))
+        chk_delete.setChecked(True)
+        lay.addWidget(chk_delete)
+
+    row = QHBoxLayout()
+    row.addStretch(1)
+    btn_no = RoundButton("取消", parent=dlg.body_widget)
+    btn_yes = RoundButton("删除", variant="danger", parent=dlg.body_widget)
+    btn_no.clicked.connect(dlg.reject)
+    btn_yes.clicked.connect(dlg.accept)
+    row.addWidget(btn_no)
+    row.addWidget(btn_yes)
+    lay.addLayout(row)
+
+    dlg.adjustSize()
+    confirmed = dlg.exec() == FramelessDialog.DialogCode.Accepted
+    delete_file = bool(confirmed and chk_delete is not None and chk_delete.isChecked())
+    return confirmed, delete_file
 
 
 def show_notice(parent: QWidget | None, title: str, message: str, *, kind: str = "warning") -> None:
@@ -181,7 +272,7 @@ def ask_text(
 
     dlg.adjustSize()
     edit.setFocus()
-    if dlg.exec() == FramelessDialog.Accepted:
+    if dlg.exec() == FramelessDialog.DialogCode.Accepted:
         return edit.text().strip()
     return None
 
@@ -273,7 +364,8 @@ class RecordDialog(FramelessDialog):
         is_recording: bool = False,
     ):
         super().__init__("录制设置", parent, resizable=True)
-        self.resize(450, 580)
+        self.resize(404, 386)
+        self.setMinimumSize(368, 356)
         self._stream_duration = stream_duration
         self._fmt_touched = False
         self._dur_touched = False
@@ -298,13 +390,13 @@ class RecordDialog(FramelessDialog):
         )
 
         root = QVBoxLayout(self.body_widget)
-        root.setContentsMargins(0, 10, 0, 14)
-        root.setSpacing(10)
+        root.setContentsMargins(0, 6, 0, 10)
+        root.setSpacing(8)
 
         scroll = QScrollArea(self.body_widget)
         scroll.setObjectName("RecordScroll")
         scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QScrollArea.NoFrame)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setStyleSheet(f"QScrollArea#RecordScroll {{ background: {BG_SURFACE}; border: none; }}")
         scroll.viewport().setObjectName("RecordScrollViewport")
         scroll.viewport().setStyleSheet(f"QWidget#RecordScrollViewport {{ background: {BG_SURFACE}; }}")
@@ -312,27 +404,30 @@ class RecordDialog(FramelessDialog):
         inner.setObjectName("RecordInner")
         inner.setStyleSheet(f"QWidget#RecordInner {{ background: {BG_SURFACE}; }}")
         v = QVBoxLayout(inner)
-        v.setContentsMargins(14, 0, 14, 0)
-        v.setSpacing(10)
+        v.setContentsMargins(10, 0, 10, 0)
+        v.setSpacing(8)
         scroll.setWidget(inner)
         self._vbar_overlay = install_overlay_scrollbar(scroll)
         root.addWidget(scroll, 1)
 
-        # Card 1: Stream & output
+        # Card 1: Compact stream & output settings (4 tight rows)
         card1 = CardFrame(inner)
         g1 = QGridLayout(card1)
-        g1.setContentsMargins(12, 12, 12, 12)
-        g1.setHorizontalSpacing(8)
-        g1.setVerticalSpacing(8)
+        g1.setContentsMargins(10, 8, 10, 8)
+        g1.setHorizontalSpacing(6)
+        g1.setVerticalSpacing(6)
+        g1.setColumnStretch(1, 1)
 
         g1.addWidget(QLabel("流地址", card1), 0, 0)
         self._url_edit = QLineEdit(url, card1)
+        self._url_edit.setFixedHeight(26)
         self._url_edit.setToolTip(wrap_url_lines(url))
         self._url_edit.editingFinished.connect(self._on_url_changed)
         g1.addWidget(self._url_edit, 0, 1, 1, 2)
 
         g1.addWidget(QLabel("保存目录", card1), 1, 0)
         self._dir_edit = QLineEdit(save_dir, card1)
+        self._dir_edit.setFixedHeight(26)
         self._dir_edit.textChanged.connect(self._update_preview)
         btn_browse = RoundButton("浏览", height=26, parent=card1)
         btn_browse.clicked.connect(self._browse_dir)
@@ -341,6 +436,7 @@ class RecordDialog(FramelessDialog):
 
         g1.addWidget(QLabel("命名模板", card1), 2, 0)
         self._tpl_combo = QComboBox(card1)
+        self._tpl_combo.setFixedHeight(26)
         self._tpl_combo.setEditable(True)
         for preset in RECORD_TEMPLATE_PRESETS:
             self._tpl_combo.addItem(preset)
@@ -353,85 +449,99 @@ class RecordDialog(FramelessDialog):
 
         g1.addWidget(QLabel("文件名", card1), 3, 0)
         self._name_edit = QLineEdit(initial_name, card1)
+        self._name_edit.setFixedHeight(26)
         self._name_edit.textChanged.connect(self._update_preview)
-        g1.addWidget(self._name_edit, 3, 1, 1, 2)
-
-        g1.addWidget(QLabel("输出格式", card1), 4, 0)
         self._fmt_combo = QComboBox(card1)
-        for ext, name in _FORMAT_OPTIONS:
-            self._fmt_combo.addItem(f"{name} ({ext})", ext)
+        self._fmt_combo.setFixedHeight(26)
+        self._fmt_combo.setFixedWidth(84)
+        self._fmt_combo.setToolTip("输出封装格式")
+        for ext, _name in _FORMAT_OPTIONS:
+            self._fmt_combo.addItem(ext, ext)
         for i, (ext, _) in enumerate(_FORMAT_OPTIONS):
             if ext == default_ext:
                 self._fmt_combo.setCurrentIndex(i)
                 break
         self._fmt_combo.currentIndexChanged.connect(self._on_format_changed)
-        g1.addWidget(self._fmt_combo, 4, 1, 1, 2)
+        g1.addWidget(self._name_edit, 3, 1)
+        g1.addWidget(self._fmt_combo, 3, 2)
 
         v.addWidget(card1)
 
-        # Card 2: Duration wheels
+        # Card 2: Compact duration wheels (3-row wheels + 2x2 quick presets side by side)
         card2 = CardFrame(inner)
         v2 = QVBoxLayout(card2)
-        v2.setContentsMargins(12, 10, 12, 12)
-        v2.setSpacing(8)
+        v2.setContentsMargins(10, 8, 10, 8)
+        v2.setSpacing(6)
 
         top_dur = QHBoxLayout()
+        top_dur.setSpacing(6)
         lbl_dur_title = QLabel("录制时长", card2)
-        lbl_dur_title.setFont(ui_font(9.2, bold=True))
+        lbl_dur_title.setFont(ui_font(9.0, bold=True))
         top_dur.addWidget(lbl_dur_title)
-        top_dur.addStretch(1)
+        self._lbl_hint = QLabel("", card2)
+        self._lbl_hint.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 8.2pt;")
+        top_dur.addWidget(self._lbl_hint, 1)
         self._lbl_dur_val = QLabel("00:00:00（不限）", card2)
         self._lbl_dur_val.setStyleSheet(f"color: {ACCENT}; font-weight: 600;")
         top_dur.addWidget(self._lbl_dur_val)
         v2.addLayout(top_dur)
 
-        presets = QHBoxLayout()
-        presets.setSpacing(6)
-        for text, h, m, s in [("30分钟", 0, 30, 0), ("1小时", 1, 0, 0), ("2小时", 2, 0, 0), ("不限", 0, 0, 0)]:
-            b = RoundButton(text, height=24, parent=card2)
-            b.clicked.connect(lambda _=False, hh=h, mm=m, ss=s: self._set_duration(hh, mm, ss))
-            presets.addWidget(b)
-        presets.addStretch(1)
-        v2.addLayout(presets)
+        dur_body = QHBoxLayout()
+        dur_body.setSpacing(8)
 
         wheels = QHBoxLayout()
-        wheels.addStretch(1)
-        self._h_wheel = WheelSelector(0, 99, card2)
-        self._m_wheel = WheelSelector(0, 59, card2)
-        self._s_wheel = WheelSelector(0, 59, card2)
-        for w, unit in [(self._h_wheel, "时"), (self._m_wheel, "分"), (self._s_wheel, "秒")]:
+        wheels.setSpacing(4)
+        self._h_wheel = WheelSelector(0, 99, card2, item_h=24, visible=3, width=48)
+        self._m_wheel = WheelSelector(0, 59, card2, item_h=24, visible=3, width=48)
+        self._s_wheel = WheelSelector(0, 59, card2, item_h=24, visible=3, width=48)
+        for idx_w, (w, unit) in enumerate([(self._h_wheel, "时"), (self._m_wheel, "分"), (self._s_wheel, "秒")]):
             w.valueChanged.connect(self._on_wheel_changed)
             wheels.addWidget(w)
             u = QLabel(unit, card2)
-            u.setStyleSheet(f"color: {TEXT_SECONDARY};")
+            u.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 8.3pt;")
             wheels.addWidget(u)
-            wheels.addSpacing(8)
-        wheels.addStretch(1)
-        v2.addLayout(wheels)
+            if idx_w < 2:
+                wheels.addSpacing(2)
+        dur_body.addLayout(wheels)
 
-        self._lbl_hint = QLabel("", card2)
-        self._lbl_hint.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 8.5pt;")
+        dur_body.addStretch(1)
+
+        presets_grid = QGridLayout()
+        presets_grid.setContentsMargins(0, 0, 0, 0)
+        presets_grid.setHorizontalSpacing(5)
+        presets_grid.setVerticalSpacing(5)
+        preset_specs = [("30分钟", 0, 30, 0), ("1小时", 1, 0, 0), ("2小时", 2, 0, 0), ("不限", 0, 0, 0)]
+        for i_p, (text, h, m, s) in enumerate(preset_specs):
+            b = RoundButton(text, height=26, parent=card2)
+            b.setMinimumWidth(56)
+            b.clicked.connect(lambda _=False, hh=h, mm=m, ss=s: self._set_duration(hh, mm, ss))
+            presets_grid.addWidget(b, i_p // 2, i_p % 2)
+        dur_body.addLayout(presets_grid)
+        v2.addLayout(dur_body)
+
         self._lbl_warn = QLabel("", card2)
-        self._lbl_warn.setStyleSheet(f"color: {WARNING}; font-size: 8.5pt;")
+        self._lbl_warn.setStyleSheet(f"color: {WARNING}; font-size: 8.2pt;")
         self._lbl_warn.setWordWrap(True)
-        v2.addWidget(self._lbl_hint)
+        self._lbl_warn.setVisible(False)
         v2.addWidget(self._lbl_warn)
         v.addWidget(card2)
 
         # Output preview
         self._lbl_preview = QLabel("", inner)
         self._lbl_preview.setWordWrap(True)
-        self._lbl_preview.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 8.3pt; padding: 0 4px;")
+        self._lbl_preview.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 8.1pt; padding: 0 2px;")
         v.addWidget(self._lbl_preview)
 
         # Footer buttons
         footer = QHBoxLayout()
-        footer.setContentsMargins(14, 0, 14, 0)
+        footer.setContentsMargins(10, 0, 10, 0)
+        footer.setSpacing(6)
         footer.addStretch(1)
-        btn_cancel = RoundButton("取消", parent=self.body_widget)
+        btn_cancel = RoundButton("取消", height=26, parent=self.body_widget)
         btn_start = RoundButton(
             "加入录制队列" if is_recording else "开始录制",
             variant="primary",
+            height=26,
             parent=self.body_widget,
         )
         btn_cancel.clicked.connect(self.reject)
@@ -441,10 +551,10 @@ class RecordDialog(FramelessDialog):
         root.addLayout(footer)
 
         if stream_duration and stream_duration > 0:
-            self._lbl_hint.setText(f"流时长：{_format_duration(stream_duration)}")
+            self._lbl_hint.setText(f"· 流 {_format_duration(stream_duration)}")
             self._prefill_duration(stream_duration)
         else:
-            self._lbl_hint.setText("直播流或未知时长，建议设置录制时长")
+            self._lbl_hint.setText("· 直播/未知时长")
             self._on_url_changed()
 
         self._update_preview()
@@ -476,8 +586,10 @@ class RecordDialog(FramelessDialog):
         selected = self._h_wheel.value() * 3600 + self._m_wheel.value() * 60 + self._s_wheel.value()
         if selected > 0 and self._stream_duration and self._stream_duration > 0 and selected > self._stream_duration:
             self._lbl_warn.setText(f"超过流时长（{_format_duration(self._stream_duration)}），流结束时将自动停止")
+            self._lbl_warn.setVisible(True)
         else:
             self._lbl_warn.setText("")
+            self._lbl_warn.setVisible(False)
 
     def _browse_dir(self) -> None:
         with suspend_crash_faulthandler():
@@ -539,11 +651,11 @@ class RecordDialog(FramelessDialog):
             return
         self._stream_duration = dur
         if dur and dur > 0:
-            self._lbl_hint.setText(f"流时长：{_format_duration(dur)}")
+            self._lbl_hint.setText(f"· 流 {_format_duration(dur)}")
             if not self._dur_touched:
                 self._prefill_duration(dur)
         else:
-            self._lbl_hint.setText(text or "直播流，建议设置录制时长")
+            self._lbl_hint.setText(f"· {text}" if text else "· 直播/未知时长")
         self._update_duration_warning()
 
     def done(self, result: int) -> None:
@@ -635,7 +747,7 @@ class _PlayerEditDialog(FramelessDialog):
         icon_row.setSpacing(6)
         self._icon_preview = QLabel(card)
         self._icon_preview.setFixedSize(26, 26)
-        self._icon_preview.setAlignment(Qt.AlignCenter)
+        self._icon_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
         icon_row.addWidget(self._icon_preview)
         self._icon_edit = QLineEdit(icon_path, card)
         self._icon_edit.setPlaceholderText("留空则自动提取播放器图标")
@@ -749,7 +861,7 @@ class DiagnosticsDialog(FramelessDialog):
 
         scroll = QScrollArea(self.body_widget)
         scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QScrollArea.NoFrame)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setMaximumHeight(320)
         scroll.setStyleSheet("background: transparent;")
         install_overlay_scrollbar(scroll)

@@ -25,8 +25,8 @@ import os
 import sys
 import tempfile
 import threading
-from typing import IO
 import time
+from typing import IO
 
 log = logging.getLogger(__name__)
 

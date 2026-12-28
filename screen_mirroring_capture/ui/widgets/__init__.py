@@ -8,8 +8,8 @@ from .buttons import (
     RoundButton,
     StartButton,
     ToggleSwitch,
-    _now_ms,
 )
+from .buttons import _now_ms as _now_ms
 from .flow import (
     AddPlayerButton,
     FlowLayout,
@@ -24,11 +24,11 @@ from .overlay import (
     SegmentedToggle,
     StreamInfoBar,
     ToastOverlay,
-    _BadgeSegment,
-    _SeamHandle,
-    _StreamRecordButton,
     install_overlay_scrollbar,
 )
+from .overlay import _BadgeSegment as _BadgeSegment
+from .overlay import _SeamHandle as _SeamHandle
+from .overlay import _StreamRecordButton as _StreamRecordButton
 from .wheel import WheelSelector
 
 __all__ = [

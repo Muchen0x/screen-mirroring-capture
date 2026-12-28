@@ -28,23 +28,13 @@ from PySide6.QtWidgets import (
 
 from ..theme import (
     ACCENT,
-    ACCENT_BORDER,
     ACCENT_SOFT,
-    BG_CARD,
-    BG_HOVER,
-    BG_PRESSED,
-    BG_SUBTLE,
-    BORDER_COLOR,
-    BORDER_HOVER,
     RADIUS,
-    TEXT_BUTTON,
     TEXT_DISABLED,
     TEXT_MUTED,
-    TEXT_PRIMARY,
-    draw_vector_icon,
-    ui_font,
 )
 from .overlay import install_overlay_scrollbar
+
 
 class PlayerIconButton(QAbstractButton):
     """Borderless square player button supporting click-to-play, long-press drag reorder, and right-click menu."""
@@ -83,8 +73,8 @@ class PlayerIconButton(QAbstractButton):
         self._long_press_timer.timeout.connect(self._begin_drag)
 
         self.setFixedSize(self._size, self._size)
-        self.setFocusPolicy(Qt.NoFocus)
-        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
 
     def sizeHint(self) -> QSize:
         return QSize(self._size, self._size)
@@ -118,7 +108,7 @@ class PlayerIconButton(QAbstractButton):
         if not self._pressed or self._dragging:
             return
         self._dragging = True
-        self.setCursor(Qt.ClosedHandCursor)
+        self.setCursor(Qt.CursorShape.ClosedHandCursor)
         self.raise_()
         self.update()
         self.dragStarted.emit(self, QPointF(QCursor.pos()))
@@ -137,12 +127,12 @@ class PlayerIconButton(QAbstractButton):
         super().leaveEvent(event)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
-        if event.button() == Qt.RightButton:
+        if event.button() == Qt.MouseButton.RightButton:
             self._long_press_timer.stop()
             self.rightClicked.emit(event.globalPosition())
             event.accept()
             return
-        if event.button() == Qt.LeftButton:
+        if event.button() == Qt.MouseButton.LeftButton:
             self._pressed = True
             self._dragging = False
             self._press_global_pos = event.globalPosition()
@@ -164,13 +154,13 @@ class PlayerIconButton(QAbstractButton):
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
-        if event.button() == Qt.LeftButton:
+        if event.button() == Qt.MouseButton.LeftButton:
             self._long_press_timer.stop()
             was_dragging = self._dragging
             was_pressed = self._pressed
             self._dragging = False
             self._pressed = False
-            self.setCursor(Qt.PointingHandCursor)
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
             self.update()
             if was_dragging:
                 self.dragFinished.emit(self, event.globalPosition())
@@ -184,8 +174,8 @@ class PlayerIconButton(QAbstractButton):
 
     def paintEvent(self, _event) -> None:
         p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing, True)
-        p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
 
         w = float(self.width())
         h = float(self.height())
@@ -198,15 +188,15 @@ class PlayerIconButton(QAbstractButton):
             p.setBrush(QColor(ACCENT_SOFT))
             p.drawRoundedRect(rect.adjusted(0.8, 0.8, -0.8, -0.8), RADIUS, RADIUS)
         elif self._pressed and effective_playable:
-            p.setPen(Qt.NoPen)
+            p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QColor(0, 0, 0, 28))
             p.drawRoundedRect(rect, RADIUS, RADIUS)
         elif self._hovered:
-            p.setPen(Qt.NoPen)
+            p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QColor(0, 0, 0, 16 if effective_playable else 10))
             p.drawRoundedRect(rect, RADIUS, RADIUS)
         elif self._active:
-            p.setPen(Qt.NoPen)
+            p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QColor(ACCENT_SOFT))
             p.drawRoundedRect(rect, RADIUS, RADIUS)
 
@@ -241,8 +231,8 @@ class AddPlayerButton(QAbstractButton):
         self._hovered = False
         self._pressed = False
         self.setFixedSize(self._size, self._size)
-        self.setFocusPolicy(Qt.NoFocus)
-        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
 
     def sizeHint(self) -> QSize:
         return QSize(self._size, self._size)
@@ -262,7 +252,7 @@ class AddPlayerButton(QAbstractButton):
         super().leaveEvent(event)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
-        if event.button() == Qt.LeftButton:
+        if event.button() == Qt.MouseButton.LeftButton:
             self._pressed = True
             self.update()
         super().mousePressEvent(event)
@@ -274,7 +264,7 @@ class AddPlayerButton(QAbstractButton):
 
     def paintEvent(self, _event) -> None:
         p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
         w = float(self.width())
         h = float(self.height())
@@ -294,7 +284,7 @@ class AddPlayerButton(QAbstractButton):
             border = QColor("#CBD5E1")
             fg = QColor(TEXT_MUTED)
 
-        pen = QPen(border, 1.1, Qt.DashLine)
+        pen = QPen(border, 1.1, Qt.PenStyle.DashLine)
         pen.setDashPattern([3.0, 2.5])
         p.setPen(pen)
         p.setBrush(bg)
@@ -303,7 +293,7 @@ class AddPlayerButton(QAbstractButton):
         cx = w / 2.0
         cy = h / 2.0
         arm = 5.0
-        plus_pen = QPen(fg, 1.65, Qt.SolidLine, Qt.RoundCap)
+        plus_pen = QPen(fg, 1.65, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
         p.setPen(plus_pen)
         p.drawLine(QPointF(cx - arm, cy), QPointF(cx + arm, cy))
         p.drawLine(QPointF(cx, cy - arm), QPointF(cx, cy + arm))
@@ -358,8 +348,8 @@ class FlowLayout(QLayout):
             return item
         return None
 
-    def expandingDirections(self) -> Qt.Orientations:
-        return Qt.Orientations(0)
+    def expandingDirections(self) -> Qt.Orientation:
+        return Qt.Orientation(0)
 
     def hasHeightForWidth(self) -> bool:
         return True
@@ -391,7 +381,8 @@ class FlowLayout(QLayout):
 
         for item in self._items:
             w = item.widget()
-            if w is not None and w.isHidden() and self.parentWidget() is not None and self.parentWidget().isVisible():
+            pw = self.parentWidget()
+            if w is not None and w.isHidden() and pw is not None and pw.isVisible():
                 continue
             hint = item.sizeHint()
             if (not hint.isValid() or hint.width() <= 0 or hint.height() <= 0) and w is not None:
@@ -430,13 +421,13 @@ class PlayerFlowArea(QScrollArea):
         self._v_spacing = max(0, int(v_spacing))
         self._target_height = self._row_height
 
-        self.setFrameShape(QFrame.NoFrame)
+        self.setFrameShape(QFrame.Shape.NoFrame)
         self.setWidgetResizable(True)
-        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.setStyleSheet("QScrollArea { background: transparent; border: none; }")
         self.viewport().setStyleSheet("background: transparent;")
-        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
 
         self._content = QWidget(self)
         self._content.setStyleSheet("background: transparent;")

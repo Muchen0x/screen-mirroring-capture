@@ -22,8 +22,10 @@ from .widgets import (
     WheelSelector,
     install_overlay_scrollbar,
 )
-from .widgets.buttons import _now_ms
-from .widgets.overlay import _BadgeSegment, _SeamHandle, _StreamRecordButton
+from .widgets.buttons import _now_ms as _now_ms
+from .widgets.overlay import _BadgeSegment as _BadgeSegment
+from .widgets.overlay import _SeamHandle as _SeamHandle
+from .widgets.overlay import _StreamRecordButton as _StreamRecordButton
 
 __all__ = [
     "AddPlayerButton",

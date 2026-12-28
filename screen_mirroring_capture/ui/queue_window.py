@@ -22,6 +22,11 @@ from .frameless import (
 )
 from .rounded_shell import LayeredRoundedShell
 from .theme import BG_SURFACE, BORDER_COLOR, RADIUS, TEXT_PRIMARY, ui_font
+from .win32_compat import WIN32_RECT as _WIN32_RECT
+from .win32_compat import get_cursor_pos as _compat_get_cursor_pos
+from .win32_compat import get_window_rect as _compat_get_window_rect
+from .win32_compat import is_key_down as _compat_is_key_down
+from .win32_compat import set_window_pos as _compat_set_window_pos
 
 # Win32 constants
 _WM_NCCALCSIZE = 0x0083
@@ -60,16 +65,6 @@ WMSZ_TOPRIGHT = 5
 WMSZ_BOTTOM = 6
 WMSZ_BOTTOMLEFT = 7
 WMSZ_BOTTOMRIGHT = 8
-
-
-from .win32_compat import (
-    WIN32_POINT as _WIN32_POINT,
-    WIN32_RECT as _WIN32_RECT,
-    get_cursor_pos as _compat_get_cursor_pos,
-    get_window_rect as _compat_get_window_rect,
-    is_key_down as _compat_is_key_down,
-    set_window_pos as _compat_set_window_pos,
-)
 
 
 class DockEdge(str, Enum):
@@ -345,20 +340,21 @@ def resolve_initial_bounds(
     """Resolve initial queue window bounds: saved if reachable, else flush right (or left) of main window."""
     areas = list(working_areas) if working_areas else []
     if not areas:
-        app = QApplication.instance()
-        if app is not None:
-            areas = [s.availableGeometry() for s in app.screens()]
+        if QApplication.instance() is not None:
+            areas = [s.availableGeometry() for s in QApplication.screens()]
     if not areas:
         areas = [QRect(0, 0, 1920, 1080)]
 
     if saved is not None and not saved.isEmpty() and _is_rect_reachable(saved, areas):
         return QRect(saved)
 
-    def_w = QueueWindow.DEFAULT_WIDTH
-    def_h = QueueWindow.DEFAULT_HEIGHT
     wa = _pick_host_working_area(main_rect, areas)
     wl, wt, wr, wb = _edges(wa)
     ml, mt, mr, _mb = _edges(main_rect)
+
+    def_w = QueueWindow.DEFAULT_WIDTH
+    raw_h = main_rect.height() if (not main_rect.isEmpty() and main_rect.height() > 0) else QueueWindow.DEFAULT_HEIGHT
+    def_h = min(raw_h, max(1, wb - wt))
 
     x = mr
     y = mt
@@ -418,8 +414,8 @@ class QueueWindow(QWidget):
         self._snap_y = SnapAxisState()
 
         self.setWindowTitle(title)
-        self.setWindowFlags(Qt.Window | Qt.FramelessWindowHint | Qt.Tool | Qt.NoDropShadowWindowHint)
-        self.setAttribute(Qt.WA_OpaquePaintEvent, True)
+        self.setWindowFlags(Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool | Qt.WindowType.NoDropShadowWindowHint)
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
         self.setMinimumSize(0, 0)
         self.resize(self.DEFAULT_WIDTH, self.DEFAULT_HEIGHT)
 
@@ -432,7 +428,7 @@ class QueueWindow(QWidget):
         self.host_widget.setStyleSheet("QWidget#QueueWindowHost { background: transparent; }")
 
         outer = QVBoxLayout(self)
-        outer.setSizeConstraint(QLayout.SetNoConstraint)
+        outer.setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)
         outer.setContentsMargins(self.RESIZE_BORDER, self.TITLEBAR_HEIGHT, self.RESIZE_BORDER, self.RESIZE_BORDER)
         outer.setSpacing(0)
         outer.addWidget(self.host_widget, 1)
@@ -457,7 +453,8 @@ class QueueWindow(QWidget):
         lay = self.host_widget.layout()
         if lay is not None:
             for i in range(lay.count()):
-                w = lay.itemAt(i).widget()
+                item = lay.itemAt(i)
+                w = item.widget() if item is not None else None
                 if w is not None and not w.isHidden():
                     fn = getattr(w, "content_minimum_size", None)
                     sz = fn() if callable(fn) else w.minimumSizeHint()
@@ -571,7 +568,7 @@ class QueueWindow(QWidget):
 
     def changeEvent(self, event: QEvent) -> None:
         super().changeEvent(event)
-        if event.type() == QEvent.ActivationChange and self.isActiveWindow():
+        if event.type() == QEvent.Type.ActivationChange and self.isActiveWindow():
             self.rounded_shell.sync_z_order(self)
             self.activated.emit()
 
@@ -588,7 +585,7 @@ class QueueWindow(QWidget):
 
     def paintEvent(self, _event) -> None:
         p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         w = float(self.width())
         h = float(self.height())
         p.fillRect(self.rect(), QColor(BG_SURFACE))
@@ -605,7 +602,7 @@ class QueueWindow(QWidget):
             p.setFont(ui_font(9.0))
             p.setPen(QColor(TEXT_PRIMARY))
             title_rect = QRectF(self.TITLE_LEFT_PAD, 0.0, right_limit - self.TITLE_LEFT_PAD, float(self.TITLEBAR_HEIGHT))
-            p.drawText(title_rect, Qt.AlignLeft | Qt.AlignVCenter, self._title)
+            p.drawText(title_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, self._title)
 
     # ── Win32 native magnetic move/resize & caption hit-test ─
 

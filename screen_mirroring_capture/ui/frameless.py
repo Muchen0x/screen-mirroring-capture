@@ -6,18 +6,30 @@ import ctypes
 import sys
 
 from PySide6.QtCore import QEvent, QObject, QPoint, QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPainterPath, QPen
+from PySide6.QtGui import (
+    QColor,
+    QContextMenuEvent,
+    QEnterEvent,
+    QGuiApplication,
+    QMouseEvent,
+    QPainter,
+    QPen,
+)
 from PySide6.QtWidgets import (
     QAbstractButton,
     QAbstractSpinBox,
+    QApplication,
     QComboBox,
     QDialog,
     QHBoxLayout,
     QLabel,
     QLayout,
     QLineEdit,
+    QMenu,
+    QPlainTextEdit,
     QScrollArea,
     QSizePolicy,
+    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
@@ -35,6 +47,20 @@ from .theme import (
     draw_vector_icon,
     format_tooltip_urls,
     ui_font,
+)
+from .win32_compat import WIN32_MINMAXINFO as _WIN32_MINMAXINFO
+from .win32_compat import WIN32_NCCALCSIZE_PARAMS as _WIN32_NCCALCSIZE_PARAMS
+from .win32_compat import (
+    create_round_rect_rgn,
+    delete_gdi_object,
+    dwm_set_window_attribute_int,
+    get_monitor_info_for_window,
+    get_window_long_ptr,
+    get_window_rect,
+    is_window_zoomed,
+    set_window_long_ptr,
+    set_window_pos,
+    set_window_rgn,
 )
 
 # Win32 window message & hit-test constants
@@ -66,25 +92,6 @@ _HTTOPRIGHT = 14
 _HTBOTTOM = 15
 _HTBOTTOMLEFT = 16
 _HTBOTTOMRIGHT = 17
-
-
-from .win32_compat import (
-    WIN32_MINMAXINFO as _WIN32_MINMAXINFO,
-    WIN32_MONITORINFO as _WIN32_MONITORINFO,
-    WIN32_NCCALCSIZE_PARAMS as _WIN32_NCCALCSIZE_PARAMS,
-    WIN32_POINT as _WIN32_POINT,
-    WIN32_RECT as _WIN32_RECT,
-    create_round_rect_rgn,
-    delete_gdi_object,
-    dwm_set_window_attribute_int,
-    get_monitor_info_for_window,
-    get_window_long_ptr,
-    get_window_rect,
-    is_window_zoomed,
-    set_window_long_ptr,
-    set_window_pos,
-    set_window_rgn,
-)
 
 
 def _compute_maximized_minmax(
@@ -147,7 +154,7 @@ def apply_rounded_window_region(widget: QWidget, *, radius: int = RADIUS, rounde
             return
         if not rounded:
             if getattr(widget, "_last_rgn_key", None) != (hwnd, 0, 0, False):
-                widget._last_rgn_key = (hwnd, 0, 0, False)
+                setattr(widget, "_last_rgn_key", (hwnd, 0, 0, False))
                 set_window_rgn(hwnd, None, True)
             return
         rc = get_window_rect(hwnd)
@@ -164,7 +171,7 @@ def apply_rounded_window_region(widget: QWidget, *, radius: int = RADIUS, rounde
             return
         rgn = create_round_rect_rgn(0, 0, w_px + 1, h_px + 1, diam, diam)
         if rgn:
-            widget._last_rgn_key = key
+            setattr(widget, "_last_rgn_key", key)
             if not set_window_rgn(hwnd, rgn, True):
                 delete_gdi_object(rgn)
     except Exception:
@@ -196,16 +203,16 @@ class CaptionButton(QAbstractButton):
         self._neutral_close = neutral_close
         self._hovered = False
         self._pressed = False
-        self.setFixedSize(36, 26)
-        self.setFocusPolicy(Qt.NoFocus)
-        self.setCursor(Qt.ArrowCursor)
+        self.setFixedSize(36, 30)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setCursor(Qt.CursorShape.ArrowCursor)
 
     def set_glyph(self, glyph: str) -> None:
         if self._glyph != glyph:
             self._glyph = glyph
             self.update()
 
-    def enterEvent(self, event: QEvent) -> None:
+    def enterEvent(self, event: QEnterEvent) -> None:
         self._hovered = True
         self.update()
         super().enterEvent(event)
@@ -217,7 +224,7 @@ class CaptionButton(QAbstractButton):
         super().leaveEvent(event)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
-        if event.button() == Qt.LeftButton:
+        if event.button() == Qt.MouseButton.LeftButton:
             self._pressed = True
             self.update()
         super().mousePressEvent(event)
@@ -229,7 +236,7 @@ class CaptionButton(QAbstractButton):
 
     def paintEvent(self, _event) -> None:
         p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         rect = QRectF(2.0, 2.0, self.width() - 4.0, self.height() - 4.0)
 
         fg = QColor(TEXT_PRIMARY)
@@ -239,17 +246,17 @@ class CaptionButton(QAbstractButton):
                 fg = QColor("#FFFFFF")
             else:
                 bg = QColor(0, 0, 0, 26 if self._pressed else 15)
-            p.setPen(Qt.NoPen)
+            p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(bg)
             p.drawRoundedRect(rect, RADIUS - 2, RADIUS - 2)
 
         icon_box = QRectF(
-            (self.width() - 12) / 2.0,
-            (self.height() - 12) / 2.0,
-            12.0,
-            12.0,
+            (self.width() - 14) / 2.0,
+            (self.height() - 14) / 2.0,
+            14.0,
+            14.0,
         )
-        draw_vector_icon(p, self._glyph, icon_box, fg, pen_width=1.25)
+        draw_vector_icon(p, self._glyph, icon_box, fg, pen_width=1.35)
 
 
 class TitleBar(QWidget):
@@ -272,7 +279,7 @@ class TitleBar(QWidget):
     ):
         super().__init__(parent)
         self.setFixedHeight(height)
-        self.setAttribute(Qt.WA_StyledBackground, False)
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, False)
 
         self._layout = QHBoxLayout(self)
         self._layout.setContentsMargins(8, 0, 6, 0)
@@ -292,15 +299,29 @@ class TitleBar(QWidget):
         self._title_label = QLabel(title, self)
         self._title_label.setFont(ui_font(9.2, bold=False))
         self._title_label.setStyleSheet(f"color: {TEXT_PRIMARY}; background: transparent;")
-        self._title_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self._title_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self._title_label.setMinimumWidth(64)
         self._layout.addWidget(self._title_label, 1)
 
         # Container for custom tool icons placed left of caption controls
         self._actions_layout = QHBoxLayout()
-        self._actions_layout.setContentsMargins(0, 0, 4, 0)
+        self._actions_layout.setContentsMargins(0, 0, 2, 0)
         self._actions_layout.setSpacing(2)
         self._layout.addLayout(self._actions_layout)
+
+        # Crisp '|' vertical divider separating custom actions from window caption buttons
+        self._actions_sep = QWidget(self)
+        self._actions_sep.setFixedSize(9, 16)
+        self._actions_sep.setStyleSheet("background: transparent;")
+        sep_lay = QHBoxLayout(self._actions_sep)
+        sep_lay.setContentsMargins(4, 1, 4, 1)
+        sep_lay.setSpacing(0)
+        sep_line = QWidget(self._actions_sep)
+        sep_line.setFixedWidth(1)
+        sep_line.setStyleSheet("background-color: #CBD5E1;")
+        sep_lay.addWidget(sep_line)
+        self._actions_sep.setVisible(False)
+        self._layout.addWidget(self._actions_sep, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self.btn_min: CaptionButton | None = None
         self.btn_max: CaptionButton | None = None
@@ -324,6 +345,7 @@ class TitleBar(QWidget):
 
     def add_action_widget(self, widget: QWidget) -> None:
         self._actions_layout.addWidget(widget)
+        self._actions_sep.setVisible(True)
 
     def set_title(self, text: str) -> None:
         self._title_label.setText(text)
@@ -342,7 +364,7 @@ class TitleBar(QWidget):
         return False
 
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
-        if event.button() == Qt.LeftButton and self.btn_max is not None:
+        if event.button() == Qt.MouseButton.LeftButton and self.btn_max is not None:
             if not self.is_interactive_child_at(event.position().toPoint()):
                 self.maximizeRequested.emit()
                 event.accept()
@@ -350,7 +372,7 @@ class TitleBar(QWidget):
         super().mouseDoubleClickEvent(event)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
-        if event.button() == Qt.LeftButton and not self.is_interactive_child_at(event.position().toPoint()):
+        if event.button() == Qt.MouseButton.LeftButton and not self.is_interactive_child_at(event.position().toPoint()):
             win = self.window()
             if win and win.windowHandle() and win.windowHandle().startSystemMove():
                 event.accept()
@@ -361,7 +383,7 @@ class TitleBar(QWidget):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
-        if self._drag_pos is not None and (event.buttons() & Qt.LeftButton):
+        if self._drag_pos is not None and (event.buttons() & Qt.MouseButton.LeftButton):
             self.window().move(event.globalPosition().toPoint() - self._drag_pos)
             event.accept()
             return
@@ -383,7 +405,7 @@ def _win32_getminmaxinfo(widget: QWidget, msg_ptr) -> tuple[bool, int]:
         if msg.message != _WM_GETMINMAXINFO:
             return False, 0
 
-        mon_info = get_monitor_info_for_window(int(msg.hWnd))
+        mon_info = get_monitor_info_for_window(int(msg.hWnd or 0))
         if mon_info is None:
             return False, 0
         rc_mon, rc_wrk = mon_info
@@ -447,7 +469,7 @@ def _win32_nccalcsize(msg_ptr) -> tuple[bool, int]:
         if msg.message != _WM_NCCALCSIZE:
             return False, 0
         if msg.wParam:
-            hwnd = int(msg.hWnd)
+            hwnd = int(msg.hWnd or 0)
             if is_window_zoomed(hwnd):
                 mon_info = get_monitor_info_for_window(hwnd)
                 if mon_info is not None:
@@ -480,7 +502,7 @@ def _win32_nchittest(widget: QWidget, msg_ptr, titlebar: TitleBar | None, resiza
         gx = ctypes.c_short(lp & 0xFFFF).value
         gy = ctypes.c_short((lp >> 16) & 0xFFFF).value
 
-        win_rc = get_window_rect(int(msg.hWnd))
+        win_rc = get_window_rect(int(msg.hWnd or 0))
         if win_rc is None:
             return False, 0
 
@@ -556,7 +578,8 @@ class GlobalInteractionFilter(QObject):
                 if callable(set_font):
                     set_font(target_font)
             set_ss = getattr(obj, "setStyleSheet", None)
-            if callable(set_ss) and obj.styleSheet() != self._TIP_STYLESHEET:
+            get_ss = getattr(obj, "styleSheet", None)
+            if callable(set_ss) and callable(get_ss) and get_ss() != self._TIP_STYLESHEET:
                 set_ss(self._TIP_STYLESHEET)
             get_text = getattr(obj, "text", None)
             set_text = getattr(obj, "setText", None)
@@ -567,24 +590,102 @@ class GlobalInteractionFilter(QObject):
                     if wrapped != cur_text:
                         set_text(wrapped)
             set_margin = getattr(obj, "setMargin", None)
+            set_cm = getattr(obj, "setContentsMargins", None)
             if callable(set_margin):
                 set_margin(0)
-                obj.setContentsMargins(0, 0, 0, 0)
+                if callable(set_cm):
+                    set_cm(0, 0, 0, 0)
             adjust = getattr(obj, "adjustSize", None)
             if callable(adjust):
                 adjust()
         finally:
             obj.setProperty("_tip_enforcing", False)
 
+    @staticmethod
+    def _show_chinese_text_context_menu(target: QWidget, global_pos: QPoint) -> bool:
+        if not isinstance(target, (QLineEdit, QPlainTextEdit, QTextEdit)):
+            return False
+        if target.contextMenuPolicy() != Qt.ContextMenuPolicy.DefaultContextMenu:
+            return False
+        menu = QMenu(target)
+        read_only = target.isReadOnly()
+        if isinstance(target, QLineEdit):
+            has_sel = target.hasSelectedText()
+            has_text = bool(target.text())
+            can_undo = target.isUndoAvailable()
+            can_redo = target.isRedoAvailable()
+        else:
+            cursor = target.textCursor()
+            has_sel = cursor.hasSelection()
+            has_text = not target.document().isEmpty()
+            can_undo = target.document().isUndoAvailable()
+            can_redo = target.document().isRedoAvailable()
+
+        if not read_only:
+            act_undo = menu.addAction("撤销\tCtrl+Z")
+            act_undo.setEnabled(can_undo)
+            act_undo.triggered.connect(target.undo)
+
+            act_redo = menu.addAction("重做\tCtrl+Y")
+            act_redo.setEnabled(can_redo)
+            act_redo.triggered.connect(target.redo)
+
+            menu.addSeparator()
+
+            act_cut = menu.addAction("剪切\tCtrl+X")
+            act_cut.setEnabled(has_sel)
+            act_cut.triggered.connect(target.cut)
+
+        act_copy = menu.addAction("复制\tCtrl+C")
+        act_copy.setEnabled(has_sel)
+        act_copy.triggered.connect(target.copy)
+
+        if not read_only:
+            cb = QGuiApplication.clipboard()
+            can_paste = bool(cb and cb.text())
+            act_paste = menu.addAction("粘贴\tCtrl+V")
+            act_paste.setEnabled(can_paste)
+            act_paste.triggered.connect(target.paste)
+
+            act_del = menu.addAction("删除")
+            act_del.setEnabled(has_sel)
+            if isinstance(target, QLineEdit):
+                act_del.triggered.connect(target.del_)
+            else:
+                act_del.triggered.connect(lambda: target.textCursor().removeSelectedText())
+
+        menu.addSeparator()
+
+        act_all = menu.addAction("全选\tCtrl+A")
+        act_all.setEnabled(has_text)
+        act_all.triggered.connect(target.selectAll)
+
+        menu.exec(global_pos)
+        return True
+
     def eventFilter(self, obj: QObject, event: QEvent) -> bool:
         et = event.type()
+        if et == QEvent.Type.ContextMenu and isinstance(event, QContextMenuEvent):
+            target: QWidget | None = None
+            if isinstance(obj, (QLineEdit, QPlainTextEdit, QTextEdit)):
+                target = obj
+            elif isinstance(obj, QWidget):
+                par = obj.parentWidget()
+                if isinstance(par, (QPlainTextEdit, QTextEdit)):
+                    target = par
+            if target is not None and self._show_chinese_text_context_menu(target, event.globalPos()):
+                event.accept()
+                return True
         if (
-            et in (QEvent.Show, QEvent.Polish, QEvent.FontChange, QEvent.StyleChange)
+            et in (QEvent.Type.Show, QEvent.Type.Polish, QEvent.Type.FontChange, QEvent.Type.StyleChange)
             and obj.metaObject().className() == "QTipLabel"
         ):
             self._enforce_tooltip_font(obj)
             return False
-        if et == QEvent.Wheel:
+        if et == QEvent.Type.Show and isinstance(obj, QWidget) and obj.isWindow():
+            if not obj.testAttribute(Qt.WidgetAttribute.WA_AlwaysShowToolTips):
+                obj.setAttribute(Qt.WidgetAttribute.WA_AlwaysShowToolTips, True)
+        if et == QEvent.Type.Wheel:
             if isinstance(obj, (QComboBox, QAbstractSpinBox)):
                 # Only allow wheel on combo when its popup is open
                 if isinstance(obj, QComboBox) and obj.view().isVisible():
@@ -597,7 +698,7 @@ class GlobalInteractionFilter(QObject):
                         return True
                     p = p.parentWidget()
                 return True
-        elif et == QEvent.MouseButtonPress:
+        elif et == QEvent.Type.MouseButtonPress:
             if isinstance(obj, QWidget) and not isinstance(obj, (QLineEdit, QComboBox, QAbstractSpinBox)):
                 win = obj.window()
                 if win is not None:
@@ -616,14 +717,15 @@ class FramelessWindow(QWidget):
         self._win32_resize_applied = False
         self.setWindowTitle(title)
         self.setWindowFlags(
-            Qt.Window
-            | Qt.FramelessWindowHint
-            | Qt.WindowSystemMenuHint
-            | Qt.NoDropShadowWindowHint
-            | (Qt.WindowMinimizeButtonHint if show_min else Qt.Widget)
-            | (Qt.WindowMaximizeButtonHint if show_max else Qt.Widget)
+            Qt.WindowType.Window
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowSystemMenuHint
+            | Qt.WindowType.NoDropShadowWindowHint
+            | (Qt.WindowType.WindowMinimizeButtonHint if show_min else Qt.WindowType.Widget)
+            | (Qt.WindowType.WindowMaximizeButtonHint if show_max else Qt.WindowType.Widget)
         )
-        self.setAttribute(Qt.WA_OpaquePaintEvent, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_AlwaysShowToolTips, True)
         self._dwm_frame_disabled_hwnd = 0
         self.rounded_shell = LayeredRoundedShell()
         ico = app_icon()
@@ -631,7 +733,7 @@ class FramelessWindow(QWidget):
             self.setWindowIcon(ico)
 
         self._outer_layout = QVBoxLayout(self)
-        self._outer_layout.setSizeConstraint(QLayout.SetNoConstraint)
+        self._outer_layout.setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)
         self._outer_layout.setContentsMargins(1, 1, 1, 1)
         self._outer_layout.setSpacing(0)
 
@@ -682,14 +784,14 @@ class FramelessWindow(QWidget):
 
     def changeEvent(self, event: QEvent) -> None:
         super().changeEvent(event)
-        if event.type() == QEvent.WindowStateChange:
+        if event.type() == QEvent.Type.WindowStateChange:
             is_max = self.isMaximized()
             self.title_bar.sync_maximized(is_max)
             m = 0 if is_max else 1
             self._outer_layout.setContentsMargins(m, m, m, m)
             self.rounded_shell.sync(self, active=not is_max)
             self.update()
-        elif event.type() == QEvent.ActivationChange and self.isActiveWindow():
+        elif event.type() == QEvent.Type.ActivationChange and self.isActiveWindow():
             self.rounded_shell.sync_z_order(self)
 
     def nativeEvent(self, event_type, message):
@@ -714,7 +816,7 @@ class FramelessWindow(QWidget):
 
     def paintEvent(self, _event) -> None:
         p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         p.fillRect(self.rect(), QColor(BG_SURFACE))
         if not self.isMaximized() and not self.rounded_shell.is_shown:
             p.setPen(QPen(QColor(BORDER_COLOR), 1.0))
@@ -729,8 +831,9 @@ class FramelessDialog(QDialog):
         super().__init__(parent)
         self._resizable = resizable
         self._win32_resize_applied = False
+        self._centered_once = False
         self.setWindowTitle(title)
-        self.setWindowFlags(Qt.Dialog | Qt.FramelessWindowHint)
+        self.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint)
         ico = app_icon()
         if not ico.isNull():
             self.setWindowIcon(ico)
@@ -755,8 +858,75 @@ class FramelessDialog(QDialog):
         self.body_widget.setStyleSheet("QWidget#FramelessBody { background: transparent; }")
         self._outer_layout.addWidget(self.body_widget, 1)
 
+    def _resolve_center_anchor(self) -> QWidget | None:
+        """Resolve the visible operating window to center this dialog on."""
+        def _usable(win: QWidget | None) -> bool:
+            if win is None or win is self:
+                return False
+            if (win.windowFlags() & Qt.WindowType.WindowType_Mask) == Qt.WindowType.Popup:
+                return False
+            return bool(win.isVisible() and not win.isMinimized() and not win.frameGeometry().isEmpty())
+
+        parent_w = self.parentWidget()
+        parent_win = parent_w.window() if parent_w is not None else None
+        active = QApplication.activeWindow()
+
+        if isinstance(parent_win, QDialog) and _usable(parent_win):
+            return parent_win
+
+        if parent_win is not None and _usable(parent_win):
+            if (
+                active is not None
+                and active is not parent_win
+                and _usable(active)
+                and type(parent_win).__name__ == "MainWindow"
+            ):
+                return active
+            return parent_win
+
+        if _usable(active):
+            return active
+        return None
+
+    def _center_on_host(self) -> None:
+        self.ensurePolished()
+        lay = self.layout()
+        if lay is not None:
+            lay.activate()
+        w = self.width() if self.width() > 0 else max(self.sizeHint().width(), 1)
+        h = self.height() if self.height() > 0 else max(self.sizeHint().height(), 1)
+
+        anchor = self._resolve_center_anchor()
+        if anchor is not None:
+            ar = anchor.frameGeometry()
+            x = ar.x() + (ar.width() - w) // 2
+            y = ar.y() + (ar.height() - h) // 2
+            screen = anchor.screen() or QApplication.screenAt(ar.center()) or QApplication.primaryScreen()
+        else:
+            screen = self.screen() or QApplication.primaryScreen()
+            if screen is None:
+                return
+            sr = screen.availableGeometry()
+            x = sr.x() + (sr.width() - w) // 2
+            y = sr.y() + (sr.height() - h) // 2
+
+        if screen is not None:
+            avail = screen.availableGeometry()
+            if w <= avail.width():
+                x = max(avail.left(), min(x, avail.right() - w + 1))
+            else:
+                x = avail.left()
+            if h <= avail.height():
+                y = max(avail.top(), min(y, avail.bottom() - h + 1))
+            else:
+                y = avail.top()
+        self.move(x, y)
+
     def showEvent(self, event) -> None:
         super().showEvent(event)
+        if not self._centered_once:
+            self._centered_once = True
+            self._center_on_host()
         if self._resizable and not self._win32_resize_applied:
             self._win32_resize_applied = True
             _apply_win32_resizable_style(self)
@@ -775,9 +945,9 @@ class FramelessDialog(QDialog):
 
     def paintEvent(self, _event) -> None:
         p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         p.fillRect(self.rect(), QColor(BG_SURFACE))
         pen = QPen(QColor(BORDER_COLOR), 1.0)
         p.setPen(pen)
-        p.setBrush(Qt.NoBrush)
+        p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawRect(QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0))
