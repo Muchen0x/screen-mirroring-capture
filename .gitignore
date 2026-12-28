@@ -1,16 +1,41 @@
+# Python bytecode & packaging
 __pycache__/
 *.pyc
+*.pyo
+*.egg-info/
+build/
+dist/
+
+# Virtual environments
 .venv/
 venv/
-dist/
-*.egg-info/
-.DS_Store
-.idea/
 uv.lock
-.claude/
-log/
-build/
 
-config/
-CHANGELOG.md
+# Tool caches & test coverage
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# OS, IDE & AI assistant/memory files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+.claude/
 .workbuddy/
+.gemini/
+.cursor/
+.windsurf/
+.antigravity/
+.codex/
+MEMORY.md
+CLAUDE.md
+AGENTS.md
+
+# Local runtime artifacts, planning docs & personal changelog
+config/
+log/
+docs/
+CHANGELOG.md

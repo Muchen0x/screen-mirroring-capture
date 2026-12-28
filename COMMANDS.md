@@ -46,6 +46,7 @@
 | 命令 | 作用 |
 |---|---|
 | `run.bat` | 自动创建 venv → `pip install -e .` → 启动 GUI |
+| `launch.vbs` | Windows 无控制台静默启动 `run.bat` |
 | `python run.py` | PyInstaller 入口包装，启动 GUI（直接运行也可） |
 
 ## 开发与验证命令
@@ -55,6 +56,6 @@
 | 命令 | 作用 |
 |---|---|
 | `python -m ruff check screen_mirroring_capture tests scripts run.py` | 运行 Ruff 静态代码风格与导入检查 |
-| `python -m mypy --show-error-codes` | 运行 22 个非 Qt 核心模块的静态类型检查（可附加 `--platform linux` 做跨平台校验） |
+| `python -m mypy --show-error-codes` | 运行全包静态类型检查（`screen_mirroring_capture` / `scripts` / `run.py`，可附加 `--platform linux` 做跨平台校验） |
 | `python -m compileall -q screen_mirroring_capture tests scripts run.py` | 编译校验全仓 Python 语法 |
 | `python -m unittest discover -s tests -v` | 运行全量单元测试与三协议本地回环 E2E 集成测试 |

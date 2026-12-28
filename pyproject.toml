@@ -1,6 +1,6 @@
 [project]
 name = "screen-mirroring-capture"
-version = "1.8.0"
+version = "2.0.0"
 description = "Capture live stream URLs via fake screen casting (DLNA / AirPlay / Chromecast)"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -66,23 +66,8 @@ ignore = ["E501"]
 [tool.mypy]
 python_version = "3.10"
 files = [
-    "screen_mirroring_capture/__init__.py",
-    "screen_mirroring_capture/__main__.py",
-    "screen_mirroring_capture/services",
-    "screen_mirroring_capture/storage.py",
-    "screen_mirroring_capture/media.py",
-    "screen_mirroring_capture/diagnostics.py",
-    "screen_mirroring_capture/net.py",
-    "screen_mirroring_capture/ssdp.py",
-    "screen_mirroring_capture/upnp.py",
-    "screen_mirroring_capture/airplay.py",
-    "screen_mirroring_capture/cast.py",
-    "screen_mirroring_capture/http_util.py",
-    "screen_mirroring_capture/single_instance.py",
-    "screen_mirroring_capture/gui.py",
-    "screen_mirroring_capture/pairing.py",
-    "screen_mirroring_capture/audio_capture.py",
-    "screen_mirroring_capture/descriptors.py",
+    "screen_mirroring_capture",
+    "scripts",
     "run.py",
 ]
 ignore_missing_imports = true
