@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+import threading
 from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor
-import threading
 from typing import Callable
 
 from ..media import _get_stream_info, _parse_stream_info

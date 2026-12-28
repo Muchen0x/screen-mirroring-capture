@@ -22,6 +22,7 @@ from urllib.request import Request, urlopen
 
 from . import descriptors
 from .http_util import read_body
+from .media_types import is_safe_cast_url
 
 log = logging.getLogger(__name__)
 
@@ -347,16 +348,19 @@ class UPnPHandler(BaseHTTPRequestHandler):
         )
         if m and self.on_url:
             url = html.unescape(m.group(1).strip())
-            cls = type(self)
-            cls._captured = True
-            self.on_url(url)
+            if is_safe_cast_url(url):
+                cls = type(self)
+                cls._captured = True
+                self.on_url(url)
 
-            # Notify subscribers that a URI was set (stopped state)
-            def _delayed_stop():
-                time.sleep(1)
-                cls._notify_stopped()
+                # Notify subscribers that a URI was set (stopped state)
+                def _delayed_stop():
+                    time.sleep(1)
+                    cls._notify_stopped()
 
-            cls._submit_callback(_delayed_stop)
+                cls._submit_callback(_delayed_stop)
+            else:
+                log.warning("DLNA rejected unsafe media URL: %r", url)
         self._xml(200, descriptors.soap_response("SetAVTransportURI", "AVTransport"))
 
     @classmethod

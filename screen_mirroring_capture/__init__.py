@@ -193,6 +193,16 @@ def capture(
             errors["dlna"] = f"DLNA（端口 {port}）{_explain(exc)}"
             print("  ⚠️  DLNA   failed to start (see --verbose)", file=sys.stderr)
 
+    shared_zc = None
+    if "airplay" in protocols and "cast" in protocols:
+        try:
+            from zeroconf import Zeroconf
+
+            shared_zc = Zeroconf(interfaces=[local_ip])
+        except Exception:
+            log.debug("Failed to create shared Zeroconf instance; falling back per-receiver", exc_info=True)
+            shared_zc = None
+
     if "airplay" in protocols:
         ap_port = airplay_port if airplay_port is not None else (port + 1 if "dlna" in protocols else port)
         try:
@@ -207,6 +217,7 @@ def capture(
                 audio_output=audio_output,
                 audio_duration=audio_duration,
                 bind_ip=bind_ip,
+                zeroconf=shared_zc,
             )
             airplay_recv.start()
             cleanups.append(airplay_recv.stop)
@@ -226,7 +237,13 @@ def capture(
             from .cast import CastReceiver
 
             cast_recv = CastReceiver(
-                name, local_ip, cp_port, _handle, on_play=on_play, bind_ip=bind_ip
+                name,
+                local_ip,
+                cp_port,
+                _handle,
+                on_play=on_play,
+                bind_ip=bind_ip,
+                zeroconf=shared_zc,
             )
             cast_recv.start()
             started.append("cast")
@@ -236,6 +253,9 @@ def capture(
             log.warning("Failed to start Cast receiver", exc_info=True)
             errors["cast"] = f"Cast（端口 {cp_port}）{_explain(exc)}"
             print("  ⚠️  Cast   failed to start (see --verbose)", file=sys.stderr)
+
+    if shared_zc is not None:
+        cleanups.append(shared_zc.close)
 
     if not started:
         detail = "；".join(errors.values()) or "未知原因"

@@ -12,11 +12,14 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
 import traceback
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Callable, Iterator, TextIO
+
+from .history_db import HistoryRepository
 
 log = logging.getLogger(__name__)
 
@@ -34,13 +37,15 @@ CONFIG_DIR = BASE_DIR / "config"
 LOG_DIR = BASE_DIR / "log"
 CONFIG_FILE = CONFIG_DIR / "config.json"
 HISTORY_FILE = CONFIG_DIR / "history.json"
+CONFIG_SCHEMA_VERSION = 2
+SESSIONS_SUBDIR = "sessions"
 
 MAX_HISTORY_RECORDS = 1000
 MAX_HISTORY_LOG_SIZE = 20 * 1024 * 1024  # 20 MB
 MAX_CRASH_LOG_SIZE = 2 * 1024 * 1024     # 2 MB
 
-# history.json is read-modify-written from both the Tk main thread and from
-# ffprobe worker threads, so every mutation must hold this lock.
+# History storage is mutated from both the UI main thread and ffprobe/recorder
+# worker threads, so every mutation must hold this lock.
 _HISTORY_LOCK = threading.RLock()
 
 # Default port per protocol — single source of truth for the UI and validation.
@@ -53,16 +58,30 @@ _META_FIELDS = ("duration", "resolution", "video_codec", "audio_codec", "bitrate
 #   append-play: append to the queue, start only when nothing is playing
 #   replace:     switch to the new URL immediately, dropping the current one
 IPC_MODE_QUEUE = "append-play"
+IPC_MODE_SWITCH = "append-switch"
 IPC_MODE_REPLACE = "replace"
-IPC_MODES = (IPC_MODE_QUEUE, IPC_MODE_REPLACE)
+IPC_MODES = (IPC_MODE_QUEUE, IPC_MODE_SWITCH, IPC_MODE_REPLACE)
+
+IPC_MODE_LABELS: dict[str, str] = {
+    IPC_MODE_QUEUE: "IPC:排队",
+    IPC_MODE_SWITCH: "IPC:切播",
+    IPC_MODE_REPLACE: "IPC:替换",
+}
+
+IPC_MODE_TOAST_LABELS: dict[str, str] = {
+    IPC_MODE_QUEUE: "排队（追加不打断）",
+    IPC_MODE_SWITCH: "切播（追加并立即切换，保留列表）",
+    IPC_MODE_REPLACE: "替换（清空列表并播放）",
+}
 
 _IPC_MODE_HINT = (
-    "mpv 正在运行时的点播方式：\n\n"
+    "mpv 正在运行时的点播方式（点击循环切换）：\n\n"
     "▸ 排队（append-play）\n"
-    "  新 URL 追加到 mpv 队列，当前内容播完后接着播，\n"
-    "  不打断正在看的内容；空闲时自动开始播放\n\n"
-    "▸ 立即切换（replace）\n"
-    "  立刻用新 URL 替换当前正在播放的内容，不排队"
+    "  新 URL 追加到 mpv 列表末尾，不打断当前播放，播完自动接着播\n\n"
+    "▸ 切播（append-switch）\n"
+    "  新 URL 追加到 mpv 列表末尾并立刻切换播放，保留之前的列表\n\n"
+    "▸ 替换（replace）\n"
+    "  清空当前 mpv 列表并立刻播放新 URL"
 )
 
 _PROTOCOL_HELP = (
@@ -88,6 +107,78 @@ _PROTOCOL_HELP = (
 
 
 # ── Player / port helpers ────────────────────────────────────
+
+
+DEFAULT_MAX_CONCURRENT_RECORDINGS = 1
+MAX_CONCURRENT_RECORDINGS_LIMIT = 6
+DEFAULT_RECORD_SUBDIR = "screen-mirroring-capture"
+
+
+def default_videos_dir() -> str:
+    """Return the default recording directory under the user's Videos folder.
+
+    On Windows, queries ``SHGetKnownFolderPath(FOLDERID_Videos)`` so folders moved
+    via Explorer (Properties -> Location) to another drive or OneDrive are detected,
+    then appends ``screen-mirroring-capture``. Falls back to
+    ``Path.home() / "Videos" / "screen-mirroring-capture"`` on other platforms or
+    on API failure.
+    """
+    base = str(Path.home() / "Videos")
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class _GUID(ctypes.Structure):
+                _fields_ = [
+                    ("Data1", wintypes.DWORD),
+                    ("Data2", wintypes.WORD),
+                    ("Data3", wintypes.WORD),
+                    ("Data4", ctypes.c_ubyte * 8),
+                ]
+
+            # FOLDERID_Videos: {18989B1D-99B5-455B-841C-AB7C74E4DDFC}
+            folder_id = _GUID(
+                0x18989B1D,
+                0x99B5,
+                0x455B,
+                (ctypes.c_ubyte * 8)(0x84, 0x1C, 0xAB, 0x7C, 0x74, 0xE4, 0xDD, 0xFC),
+            )
+            ptr = ctypes.c_void_p()
+            shell32 = ctypes.windll.shell32
+            ole32 = ctypes.windll.ole32
+            shell32.SHGetKnownFolderPath.argtypes = [
+                ctypes.POINTER(_GUID),
+                wintypes.DWORD,
+                wintypes.HANDLE,
+                ctypes.POINTER(ctypes.c_void_p),
+            ]
+            shell32.SHGetKnownFolderPath.restype = ctypes.c_long
+            ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+            ole32.CoTaskMemFree.restype = None
+
+            hr = shell32.SHGetKnownFolderPath(ctypes.byref(folder_id), 0, None, ctypes.byref(ptr))
+            try:
+                if hr == 0 and ptr.value:
+                    resolved = ctypes.wstring_at(ptr.value).strip()
+                    if resolved:
+                        base = os.path.normpath(resolved)
+            finally:
+                if ptr.value:
+                    ole32.CoTaskMemFree(ptr)
+        except Exception:
+            pass
+    return os.path.normpath(os.path.join(base, DEFAULT_RECORD_SUBDIR))
+
+
+def _get_max_concurrent_recordings(config: dict) -> int:
+    """Return clamped max concurrent recording count (1..MAX_CONCURRENT_RECORDINGS_LIMIT)."""
+    raw = config.get("max_concurrent_recordings", DEFAULT_MAX_CONCURRENT_RECORDINGS)
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        val = DEFAULT_MAX_CONCURRENT_RECORDINGS
+    return max(1, min(MAX_CONCURRENT_RECORDINGS_LIMIT, val))
 
 
 def _get_ipc_mode(config: dict) -> str:
@@ -242,8 +333,8 @@ def _seed_default_players() -> dict[str, str]:
 # ── Config / history / log persistence ───────────────────────
 
 
-def _atomic_write_text(path: Path, text: str) -> None:
-    """Atomically write UTF-8 text via a same-directory temp file and os.replace."""
+def _atomic_write_text(path: Path, text: str, *, max_retries: int = 5) -> None:
+    """Atomically write UTF-8 text via a same-directory temp file and os.replace with Windows lock retry."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     try:
@@ -251,13 +342,43 @@ def _atomic_write_text(path: Path, text: str) -> None:
             fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp_name, path)
+        delay = 0.02
+        for attempt in range(max(1, int(max_retries))):
+            try:
+                os.replace(tmp_name, path)
+                return
+            except PermissionError:
+                if attempt + 1 >= max_retries:
+                    raise
+                time.sleep(delay)
+                delay *= 2.0
+            except OSError as exc:
+                winerr = getattr(exc, "winerror", None)
+                if winerr in (5, 32) and attempt + 1 < max_retries:
+                    time.sleep(delay)
+                    delay *= 2.0
+                    continue
+                raise
     except Exception:
         try:
             os.unlink(tmp_name)
         except OSError:
             pass
         raise
+
+
+def normalize_config(raw: dict) -> dict:
+    """Normalize and schema-tag loaded config while preserving unknown user extension fields."""
+    cfg = copy.deepcopy(raw) if isinstance(raw, dict) else {}
+    cfg.pop("default_player", None)
+    cfg.setdefault("schema_version", CONFIG_SCHEMA_VERSION)
+    if not isinstance(cfg.get("schema_version"), int) or cfg["schema_version"] < CONFIG_SCHEMA_VERSION:
+        cfg["schema_version"] = CONFIG_SCHEMA_VERSION
+    if "max_concurrent_recordings" in cfg:
+        cfg["max_concurrent_recordings"] = _get_max_concurrent_recordings(cfg)
+    if "mpv_ipc_mode" in cfg:
+        cfg["mpv_ipc_mode"] = _get_ipc_mode(cfg)
+    return cfg
 
 
 def _backup_corrupt_config(path: Path) -> Path | None:
@@ -312,12 +433,13 @@ class ConfigStore:
             return
         target = self._pending_path
         payload = json.dumps(self._cache, ensure_ascii=False, indent=2)
-        self._dirty = False
         try:
             _atomic_write_text(target, payload)
+            self._dirty = False
             self._cached_sig = _stat_signature(target)
         except Exception:
-            log.debug("Failed to save config", exc_info=True)
+            # Retain _dirty = True so subsequent flush() / save() retries instead of losing state.
+            log.warning("Failed to save config to %s; keeping dirty flag for retry", target, exc_info=True)
 
     def load(self) -> dict:
         with self._lock:
@@ -336,7 +458,7 @@ class ConfigStore:
                     config = json.loads(path.read_text(encoding="utf-8"))
                     if not isinstance(config, dict):
                         raise ValueError("config root must be a JSON object")
-                    config.pop("default_player", None)
+                    config = normalize_config(config)
                     needs_save = False
                     if "players" not in config or not isinstance(config["players"], dict):
                         config["players"] = _seed_default_players()
@@ -358,7 +480,7 @@ class ConfigStore:
                         backup if backup is not None else "（备份失败）",
                     )
 
-            config = {"players": _seed_default_players()}
+            config = normalize_config({"players": _seed_default_players()})
             self._cache = copy.deepcopy(config)
             self._cached_path = path
             self._pending_path = path
@@ -414,12 +536,12 @@ class HistoryStore:
             return
         target = self._pending_path
         payload = json.dumps({"records": self._cache}, ensure_ascii=False, indent=2)
-        self._dirty = False
         try:
             _atomic_write_text(target, payload)
+            self._dirty = False
             self._cached_sig = _stat_signature(target)
         except Exception:
-            log.debug("Failed to save history", exc_info=True)
+            log.warning("Failed to save history to %s; keeping dirty flag for retry", target, exc_info=True)
 
     def load(self) -> list[dict]:
         with self._lock:
@@ -472,6 +594,39 @@ class HistoryStore:
 CONFIG_STORE = ConfigStore(lambda: CONFIG_FILE, debounce_sec=STORAGE_DEBOUNCE_SEC)
 HISTORY_STORE = HistoryStore(lambda: HISTORY_FILE, debounce_sec=STORAGE_DEBOUNCE_SEC)
 
+_HISTORY_REPO_LOCK = threading.RLock()
+_HISTORY_REPO: HistoryRepository | None = None
+_HISTORY_REPO_PATH: Path | None = None
+
+
+def _get_history_repo() -> HistoryRepository:
+    """Return the active SQLite WAL HistoryRepository matching current HISTORY_FILE directory."""
+    global _HISTORY_REPO, _HISTORY_REPO_PATH
+    with _HISTORY_REPO_LOCK:
+        json_path = Path(HISTORY_FILE)
+        db_path = json_path.with_suffix(".db")
+        if _HISTORY_REPO is None or _HISTORY_REPO_PATH != db_path:
+            if _HISTORY_REPO is not None:
+                _HISTORY_REPO.close()
+            repo = HistoryRepository(db_path, max_records=MAX_HISTORY_RECORDS)
+            if json_path.is_file():
+                repo.migrate_from_json(json_path)
+            _HISTORY_REPO = repo
+            _HISTORY_REPO_PATH = db_path
+        elif json_path.is_file():
+            _HISTORY_REPO.migrate_from_json(json_path)
+        return _HISTORY_REPO
+
+
+def close_history_db() -> None:
+    """Close the active SQLite history connection cleanly."""
+    global _HISTORY_REPO, _HISTORY_REPO_PATH
+    with _HISTORY_REPO_LOCK:
+        if _HISTORY_REPO is not None:
+            _HISTORY_REPO.close()
+            _HISTORY_REPO = None
+            _HISTORY_REPO_PATH = None
+
 
 def flush_storage() -> None:
     """Synchronously flush any debounced config and history writes to disk."""
@@ -480,6 +635,7 @@ def flush_storage() -> None:
 
 
 atexit.register(flush_storage)
+atexit.register(close_history_db)
 
 
 def _load_config() -> dict:
@@ -493,100 +649,376 @@ def _save_config(config: dict) -> None:
 
 
 def _load_history() -> list:
-    """Load capture history via the in-memory cached HistoryStore."""
-    return HISTORY_STORE.load()
+    """Load capture history from SQLite WAL repository (auto-migrating legacy history.json)."""
+    with _HISTORY_LOCK:
+        return _get_history_repo().list_records()
 
 
 def _save_history(records: list) -> None:
-    """Save capture history via the debounced in-memory HistoryStore."""
-    HISTORY_STORE.save(records)
+    """Persist full capture history list atomically into SQLite WAL repository."""
+    with _HISTORY_LOCK:
+        _get_history_repo().replace_all(records)
 
 
 def _add_history_record(url: str, info: dict, remark: str = "") -> None:
-    """Add a capture record to history."""
+    """Add a capture record directly into SQLite WAL repository in O(1)."""
     with _HISTORY_LOCK:
-        records = _load_history()
-        # Derive the id from the highest existing id: using len(records) + 1
-        # would collide with a surviving record after any deletion.
-        next_id = max((r.get("id", 0) for r in records), default=0) + 1
-        record = {
-            "id": next_id,
-            "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "url": url,
-            "duration": info.get("duration", "未知"),
-            "video_codec": info.get("video_codec", ""),
-            "resolution": info.get("resolution", ""),
-            "fps": info.get("fps", ""),
-            "audio_codec": info.get("audio_codec", ""),
-            "bitrate": info.get("bitrate", ""),
-            "recorded": False,
-            "output": None,
-            "remark": remark,
-        }
-        records.append(record)
-        if len(records) > MAX_HISTORY_RECORDS:
-            records = records[-MAX_HISTORY_RECORDS:]
-        _save_history(records)
+        _get_history_repo().add_record(url, info, remark=remark)
 
 
 def _mark_history_record(url: str, output_path: str) -> None:
-    """Mark the most recent matching history record as recorded."""
+    """Mark the most recent unrecorded matching record as recorded in SQLite (or append re-recording)."""
     with _HISTORY_LOCK:
-        records = _load_history()
-        for record in reversed(records):
-            if record["url"] == url and not record.get("recorded"):
-                record["recorded"] = True
-                record["output"] = output_path
-                break
-        _save_history(records)
+        _get_history_repo().mark_recorded(url, output_path)
 
 
-def _load_recent_logs(max_lines: int = 200, *, _chunk_size: int = 8192) -> list[str]:
-    """Load up to *max_lines* trailing log lines from history.log via reverse chunked seeks."""
+def _tail_file_lines(path: Path, max_lines: int, *, _chunk_size: int = 8192) -> list[str]:
+    if max_lines <= 0 or not path.is_file():
+        return []
+    with open(path, "rb") as fh:
+        fh.seek(0, os.SEEK_END)
+        pos = fh.tell()
+        if pos == 0:
+            return []
+        chunks: list[bytes] = []
+        newline_count = 0
+        target_newlines = max_lines + 1
+        while pos > 0 and newline_count < target_newlines:
+            read_size = min(_chunk_size, pos)
+            pos -= read_size
+            fh.seek(pos)
+            data = fh.read(read_size)
+            chunks.append(data)
+            newline_count += data.count(b"\n")
+        tail_bytes = b"".join(reversed(chunks))
+    text = tail_bytes.decode("utf-8", errors="replace")
+    return text.splitlines()[-max_lines:]
+
+
+def _load_recent_logs(
+    max_lines: int = 200,
+    *,
+    log_dir: Path | None = None,
+    include_active_sessions: bool = False,
+    _chunk_size: int = 8192,
+) -> list[str]:
+    """Load up to *max_lines* trailing log lines across active session logs, archived sessions, and legacy history.log."""
     if max_lines <= 0:
         return []
+    base_dir = Path(log_dir) if log_dir is not None else LOG_DIR
     try:
-        history_file = LOG_DIR / "history.log"
-        if not history_file.exists():
+        candidates: list[Path] = []
+        if include_active_sessions and base_dir.is_dir():
+            active = sorted(
+                (p for p in base_dir.glob("session_*.log") if p.is_file()),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            candidates.extend(active)
+        sessions_dir = base_dir / SESSIONS_SUBDIR
+        if sessions_dir.is_dir():
+            archived = sorted(
+                (p for p in sessions_dir.glob("session_*.log") if p.is_file()),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            candidates.extend(archived)
+        history_file = base_dir / "history.log"
+        if history_file.is_file():
+            candidates.append(history_file)
+
+        if not candidates:
             return []
-        with open(history_file, "rb") as fh:
-            fh.seek(0, os.SEEK_END)
-            pos = fh.tell()
-            if pos == 0:
-                return []
-            chunks: list[bytes] = []
-            newline_count = 0
-            target_newlines = max_lines + 1
-            while pos > 0 and newline_count < target_newlines:
-                read_size = min(_chunk_size, pos)
-                pos -= read_size
-                fh.seek(pos)
-                data = fh.read(read_size)
-                chunks.append(data)
-                newline_count += data.count(b"\n")
-            tail_bytes = b"".join(reversed(chunks))
-        text = tail_bytes.decode("utf-8", errors="replace")
-        return text.splitlines()[-max_lines:]
+        collected: list[str] = []
+        remaining = max_lines
+        for fp in candidates:
+            if remaining <= 0:
+                break
+            lines = _tail_file_lines(fp, remaining, _chunk_size=_chunk_size)
+            if lines:
+                collected = lines + collected
+                remaining = max_lines - len(collected)
+        return collected[-max_lines:]
     except Exception:
         log.debug("Failed to load recent logs", exc_info=True)
     return []
 
 
+_SESSION_HEADER_PREFIX = "=== 会话 "
+
+
+def _parse_session_stamp_from_filename(session_file: Path) -> str:
+    name = session_file.name
+    if name.startswith("session_") and name.endswith(".log"):
+        raw = name[len("session_") : -len(".log")]
+        parts = raw.split("_")
+        if len(parts) >= 2:
+            return f"{parts[0]} {parts[1].replace('-', ':')}"
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _build_session_dict(title: str, lines: list[str], *, source_file: str = "") -> dict:
+    err_n = sum(1 for ln in lines if "[ERROR]" in ln or "[CRITICAL]" in ln)
+    warn_n = sum(1 for ln in lines if "[WARNING]" in ln or "[WARN]" in ln)
+    d: dict = {
+        "title": title,
+        "lines": list(lines),
+        "count": len(lines),
+        "errors": err_n,
+        "warnings": warn_n,
+    }
+    if source_file:
+        d["source_file"] = source_file
+    return d
+
+
+def _load_legacy_history_log_sessions(history_file: Path) -> list[dict]:
+    """Parse legacy concatenated history.log strictly on session headers (never splitting on blank lines)."""
+    if not history_file.is_file():
+        return []
+    raw_lines = history_file.read_text(encoding="utf-8", errors="replace").splitlines()
+    sessions: list[dict] = []
+    cur_title = ""
+    cur_lines: list[str] = []
+
+    def flush_session() -> None:
+        nonlocal cur_title, cur_lines
+        trimmed = [ln for ln in cur_lines if ln.strip()]
+        if not trimmed:
+            cur_title = ""
+            cur_lines = []
+            return
+        title = cur_title
+        if not title:
+            first = trimmed[0].strip()
+            ts = first[:8] if len(first) >= 8 and first[2:3] == ":" and first[5:6] == ":" else ""
+            title = f"历史会话（{ts}）" if ts else f"历史会话 #{len(sessions) + 1}"
+        sessions.append(_build_session_dict(title, trimmed))
+        cur_title = ""
+        cur_lines = []
+
+    for ln in raw_lines:
+        stripped = ln.strip()
+        if stripped.startswith(_SESSION_HEADER_PREFIX) and stripped.endswith(" ==="):
+            flush_session()
+            cur_title = stripped[len(_SESSION_HEADER_PREFIX) : -len(" ===")].strip()
+            continue
+        # Preserve blank lines inside a session instead of splitting a traceback into two sessions.
+        if stripped or cur_lines:
+            cur_lines.append(ln)
+    flush_session()
+    sessions.reverse()
+    return sessions
+
+
+MAX_LAZY_SESSION_BYTES = 2 * 1024 * 1024  # 2 MB per session read cap
+
+
+def _load_history_log_session_lines(
+    source_file: str | Path,
+    *,
+    max_bytes: int = MAX_LAZY_SESSION_BYTES,
+) -> list[str]:
+    """Lazily read a single archived session log file (capped to trailing *max_bytes*)."""
+    fp = Path(source_file)
+    if not fp.is_file():
+        return []
+    limit = max(4096, int(max_bytes))
+    try:
+        size = fp.stat().st_size
+        if size <= limit:
+            raw = fp.read_text(encoding="utf-8", errors="replace").splitlines()
+        else:
+            with open(fp, "rb") as fh:
+                fh.seek(-limit, os.SEEK_END)
+                chunk = fh.read()
+            lines = chunk.decode("utf-8", errors="replace").splitlines()
+            # Drop potentially truncated leading partial line
+            raw = lines[1:] if len(lines) > 1 else lines
+        return [ln for ln in raw if ln.strip()]
+    except OSError:
+        return []
+
+
+def _load_history_log_sessions(max_sessions: int = 40, *, lazy: bool = False) -> list[dict]:
+    """Load archived per-session log files (newest first) plus any legacy history.log sessions.
+
+    When *lazy* is True, archived per-session files only read stat metadata (size/timestamp)
+    and defer reading file contents until ``_load_history_log_session_lines()`` is invoked.
+    """
+    limit = max(1, int(max_sessions))
+    sessions: list[dict] = []
+    try:
+        sessions_dir = LOG_DIR / SESSIONS_SUBDIR
+        if sessions_dir.is_dir():
+            files = sorted(
+                (p for p in sessions_dir.glob("session_*.log") if p.is_file()),
+                key=lambda p: (p.stat().st_mtime, p.name),
+                reverse=True,
+            )
+            for fp in files[:limit]:
+                try:
+                    st = fp.stat()
+                    if st.st_size <= 0:
+                        continue
+                    title = _parse_session_stamp_from_filename(fp)
+                    if lazy:
+                        sessions.append(
+                            {
+                                "title": title,
+                                "lines": [],
+                                "loaded": False,
+                                "size_bytes": int(st.st_size),
+                                "count": 0,
+                                "errors": 0,
+                                "warnings": 0,
+                                "source_file": str(fp),
+                            }
+                        )
+                        continue
+                    non_empty = _load_history_log_session_lines(fp)
+                    if not non_empty:
+                        continue
+                    entry = _build_session_dict(title, non_empty, source_file=str(fp))
+                    entry["loaded"] = True
+                    entry["size_bytes"] = int(st.st_size)
+                    sessions.append(entry)
+                except OSError:
+                    continue
+
+        if len(sessions) < limit:
+            legacy_file = LOG_DIR / "history.log"
+            if legacy_file.is_file():
+                for sess in _load_legacy_history_log_sessions(legacy_file):
+                    sess["loaded"] = True
+                    sessions.append(sess)
+    except Exception:
+        log.debug("Failed to load history log sessions", exc_info=True)
+    return sessions[:limit]
+
+
+def _save_history_log_sessions(sessions: list[dict]) -> None:
+    """Persist session deletions: O(1) unlink removed per-session files and update legacy history.log if needed."""
+    try:
+        keep_files = {
+            os.path.normcase(os.path.abspath(str(s["source_file"])))
+            for s in sessions
+            if s.get("source_file")
+        }
+        sessions_dir = LOG_DIR / SESSIONS_SUBDIR
+        if sessions_dir.is_dir():
+            for fp in sessions_dir.glob("session_*.log"):
+                if fp.is_file() and os.path.normcase(os.path.abspath(str(fp))) not in keep_files:
+                    try:
+                        fp.unlink()
+                    except OSError:
+                        pass
+
+        legacy_sessions = [s for s in sessions if not s.get("source_file")]
+        history_file = LOG_DIR / "history.log"
+        if not legacy_sessions:
+            if history_file.exists():
+                history_file.unlink()
+            return
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        chunks: list[str] = []
+        for sess in reversed(legacy_sessions):
+            lines = [str(ln) for ln in (sess.get("lines") or []) if str(ln).strip()]
+            if not lines:
+                continue
+            title = str(sess.get("title") or "").strip() or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            chunks.append(f"{_SESSION_HEADER_PREFIX}{title} ===\n" + "\n".join(lines))
+        if not chunks:
+            if history_file.exists():
+                history_file.unlink()
+            return
+        _atomic_write_text(history_file, "\n\n".join(chunks) + "\n\n")
+    except Exception:
+        log.debug("Failed to save history log sessions", exc_info=True)
+
+
+def _prune_session_archive(sessions_dir: Path, *, max_total_bytes: int | None = None, max_files: int = 60) -> int:
+    """Evict oldest complete session files when archive exceeds quota (never slicing mid-session)."""
+    if not sessions_dir.is_dir():
+        return 0
+    limit_bytes = MAX_HISTORY_LOG_SIZE if max_total_bytes is None else max(1024, int(max_total_bytes))
+    files = sorted(
+        (p for p in sessions_dir.glob("session_*.log") if p.is_file()),
+        key=lambda p: (p.stat().st_mtime, p.name),
+    )
+    total = sum(p.stat().st_size for p in files)
+    removed = 0
+    while len(files) > 1 and (len(files) > max_files or total > limit_bytes):
+        oldest = files.pop(0)
+        try:
+            sz = oldest.stat().st_size
+            oldest.unlink()
+            total -= sz
+            removed += 1
+        except OSError:
+            pass
+    return removed
+
+
+def _archive_session_log(
+    session_file: Path,
+    *,
+    max_total_bytes: int | None = None,
+    max_files: int = 60,
+) -> Path | None:
+    """Move a finished non-empty session log into LOG_DIR/sessions in O(1) and enforce whole-file quota."""
+    try:
+        if not session_file.is_file():
+            return None
+        if session_file.stat().st_size == 0 or not session_file.read_text(encoding="utf-8", errors="replace").strip():
+            session_file.unlink(missing_ok=True)
+            return None
+        sessions_dir = LOG_DIR / SESSIONS_SUBDIR
+        sessions_dir.mkdir(parents=True, exist_ok=True)
+        dest = sessions_dir / session_file.name
+        idx = 1
+        while dest.exists():
+            dest = sessions_dir / f"{session_file.stem}_{idx}{session_file.suffix}"
+            idx += 1
+        try:
+            os.replace(session_file, dest)
+        except OSError:
+            shutil.move(str(session_file), str(dest))
+        _prune_session_archive(sessions_dir, max_total_bytes=max_total_bytes, max_files=max_files)
+        return dest
+    except Exception:
+        log.debug("Failed to archive session log %s", session_file, exc_info=True)
+        return None
+
+
 def _merge_session_to_history(session_file: Path) -> None:
-    """Append current session log to history.log and delete session file."""
+    """Legacy compatibility: append session log to history.log and trim cleanly at session boundaries."""
     try:
         if not session_file.exists():
             return
+        content = session_file.read_text(encoding="utf-8").strip()
+        if not content:
+            session_file.unlink()
+            return
         LOG_DIR.mkdir(parents=True, exist_ok=True)
         history_file = LOG_DIR / "history.log"
+        stamp = _parse_session_stamp_from_filename(session_file)
         with open(history_file, "a", encoding="utf-8") as hf:
-            hf.write(session_file.read_text(encoding="utf-8"))
-            hf.write("\n")
+            hf.write(f"{_SESSION_HEADER_PREFIX}{stamp} ===\n")
+            hf.write(content)
+            hf.write("\n\n")
         session_file.unlink()
         if history_file.exists() and history_file.stat().st_size > MAX_HISTORY_LOG_SIZE:
             lines = history_file.read_text(encoding="utf-8").splitlines()
             mid = len(lines) // 2
-            _atomic_write_text(history_file, "\n".join(lines[mid:]) + "\n")
+            # Prefer trimming at a complete session boundary >= mid when multiple sessions exist.
+            cut = next(
+                (i for i in range(mid, len(lines)) if lines[i].startswith(_SESSION_HEADER_PREFIX)),
+                mid,
+            )
+            if cut == len(lines):
+                cut = mid
+            _atomic_write_text(history_file, "\n".join(lines[cut:]) + "\n")
     except Exception:
         log.debug("Failed to merge session to history", exc_info=True)
 
@@ -601,6 +1033,13 @@ def _clear_log_files(mode: str = "history", current_file: Path | None = None) ->
             history_file = LOG_DIR / "history.log"
             if history_file.exists():
                 history_file.unlink()
+            sessions_dir = LOG_DIR / SESSIONS_SUBDIR
+            if sessions_dir.is_dir():
+                for fp in sessions_dir.glob("session_*.log"):
+                    try:
+                        fp.unlink()
+                    except OSError:
+                        pass
     except Exception:
         log.debug("Failed to clear log files", exc_info=True)
 

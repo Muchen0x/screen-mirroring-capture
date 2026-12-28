@@ -167,7 +167,10 @@ class _SRPServer:
         return self._K.to_bytes(64, "big")
 
     def set_client_public(self, A_bytes: bytes) -> None:
-        self._A = int.from_bytes(A_bytes, "big")
+        A_val = int.from_bytes(A_bytes, "big")
+        if A_val % _N == 0:
+            raise ValueError("Invalid SRP client public key (A % N == 0)")
+        self._A = A_val
         u = _H(self._A, self._B, pad=True)
         S = pow(self._A * pow(self._v, u, _N), self._b, _N) % _N
         self._K = _H(S)
@@ -266,8 +269,8 @@ class HapSession:
         if not client_pub or not client_proof:
             log.warning("pair-setup: missing PUBLICKEY or PROOF in M3")
             return _tlv_encode([_Tag.STATE, b"\x04", _Tag.ERROR, b"\x01"])
-        self._srp.set_client_public(client_pub)
         try:
+            self._srp.set_client_public(client_pub)
             self._srp.verify(client_proof)
         except (ValueError, AssertionError):
             log.warning("pair-setup: SRP verification failed")

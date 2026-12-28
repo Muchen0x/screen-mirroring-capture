@@ -14,7 +14,11 @@ from __future__ import annotations
 import logging
 import socket
 import threading
+import time
 from typing import BinaryIO, Callable
+
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 
 log = logging.getLogger(__name__)
 
@@ -39,34 +43,42 @@ class AudioCapture:
         self._sock.bind((bind_addr, 0))
         self.port = self._sock.getsockname()[1]
         self._shk: bytes | None = None
+        self._cipher: ChaCha20Poly1305 | None = None
         self._duration: float | None = None
         self._running = False
         self._file: BinaryIO | None = None
         self._thread: threading.Thread | None = None
         self._pkt_count = 0
+        self._session_gen = 0
         self._on_done = on_done
         self._output_path: str | None = None
         self._lock = threading.Lock()
+        self._lifecycle_lock = threading.RLock()
 
     def start(
         self, output_path: str, shk: bytes | None = None, duration: float | None = None
     ) -> None:
-        if self._sock is None:
-            raise RuntimeError("AudioCapture is closed")
-        # Ensure repeated start() calls never leak a previous open handle or thread.
-        if self._running or self._file is not None:
-            self.stop()
-        fh = open(output_path, "wb")
-        with self._lock:
-            self._shk = shk
-            self._duration = duration
-            self._output_path = output_path
-            self._file = fh
-            self._pkt_count = 0
-            self._running = True
-            self._thread = threading.Thread(target=self._loop, daemon=True)
-            thread = self._thread
-        thread.start()
+        with self._lifecycle_lock:
+            if self._sock is None:
+                raise RuntimeError("AudioCapture is closed")
+            # Ensure repeated or concurrent start() calls never leak a previous handle or thread.
+            if self._running or self._file is not None:
+                self.stop()
+            cipher = ChaCha20Poly1305(shk) if shk else None
+            fh = open(output_path, "wb")
+            with self._lock:
+                self._session_gen += 1
+                gen = self._session_gen
+                self._shk = shk
+                self._cipher = cipher
+                self._duration = duration
+                self._output_path = output_path
+                self._file = fh
+                self._pkt_count = 0
+                self._running = True
+                self._thread = threading.Thread(target=self._loop, args=(gen, output_path), daemon=True)
+                thread = self._thread
+            thread.start()
         log.debug(
             "AudioCapture: listening on UDP :%d → %s (shk=%s, duration=%s)",
             self.port,
@@ -77,27 +89,30 @@ class AudioCapture:
 
     def stop(self) -> int:
         """Stop capturing.  Safe to call repeatedly and from several threads."""
-        with self._lock:
-            self._running = False
-        thread = self._thread
-        if thread and thread is not threading.current_thread():
-            thread.join(timeout=2)
-        with self._lock:
-            self._close_file_locked()
-            n = self._pkt_count
+        with self._lifecycle_lock:
+            with self._lock:
+                self._running = False
+                thread = self._thread
+            if thread and thread is not threading.current_thread():
+                thread.join(timeout=2)
+            with self._lock:
+                self._close_file_locked()
+                self._cipher = None
+                n = self._pkt_count
         log.debug("AudioCapture: stopped, %d packets captured", n)
         return n
 
     def close(self) -> None:
         """Stop and release the UDP socket (receiver shutdown path)."""
-        self.stop()
-        with self._lock:
-            sock, self._sock = self._sock, None
-        if sock is not None:
-            try:
-                sock.close()
-            except OSError:
-                pass
+        with self._lifecycle_lock:
+            self.stop()
+            with self._lock:
+                sock, self._sock = self._sock, None
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
 
     def _close_file_locked(self) -> None:
         if self._file is not None:
@@ -111,14 +126,12 @@ class AudioCapture:
     def active(self) -> bool:
         return self._running
 
-    def _loop(self) -> None:
-        import time
-
+    def _loop(self, gen: int, output_path: str) -> None:
         sock = self._sock
         if sock is None:
             return
         started = time.monotonic()
-        sock.settimeout(1.0)
+        sock.settimeout(0.2)
         while self._running:
             if self._duration and (time.monotonic() - started) >= self._duration:
                 log.debug("AudioCapture: duration limit reached")
@@ -130,11 +143,14 @@ class AudioCapture:
                 continue
             except OSError:
                 break
+        should_notify = False
         with self._lock:
-            self._running = False
-            self._close_file_locked()
-        if self._on_done and self._output_path:
-            self._on_done(self._output_path)
+            if self._session_gen == gen:
+                self._running = False
+                self._close_file_locked()
+                should_notify = bool(self._on_done and output_path)
+        if should_notify and self._on_done:
+            self._on_done(output_path)
 
     def _handle_packet(self, data: bytes) -> None:
         # Minimum: 12 (RTP header) + 1 (payload) + 16 (tag) + 8 (nonce)
@@ -149,12 +165,10 @@ class AudioCapture:
         if not payload:
             return
 
-        if self._shk:
-            from cryptography.exceptions import InvalidTag
-            from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
-
+        cipher = self._cipher
+        if cipher is not None:
             try:
-                audio_data = ChaCha20Poly1305(self._shk).decrypt(
+                audio_data = cipher.decrypt(
                     nonce.rjust(12, b"\x00"),
                     payload + tag,
                     aad,

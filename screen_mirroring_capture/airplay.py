@@ -24,7 +24,8 @@ from zeroconf._exceptions import NonUniqueNameException
 
 from .audio_capture import AudioCapture
 from .http_util import ReceiverHTTPServer, read_body
-from .pairing import HAPSocket, HapSession, fairplay_setup
+from .media_types import is_safe_cast_url
+from .pairing import HapSession, HAPSocket, fairplay_setup
 
 log = logging.getLogger(__name__)
 
@@ -355,12 +356,15 @@ class AirPlayHandler(BaseHTTPRequestHandler):
                 url = m.group(1).strip()
 
         if url and self.on_url:
-            log.debug("AirPlay captured URL: %s", url)
-            cls = type(self)
-            cls._captured = True
-            self.on_url(url)
-            if self.on_play:
-                cls._submit_callback(self.on_play)
+            if is_safe_cast_url(url):
+                log.debug("AirPlay captured URL: %s", url)
+                cls = type(self)
+                cls._captured = True
+                self.on_url(url)
+                if self.on_play:
+                    cls._submit_callback(self.on_play)
+            else:
+                log.warning("AirPlay rejected unsafe media URL: %r", url)
 
         self._respond(200, b"")
 
@@ -369,12 +373,15 @@ class AirPlayHandler(BaseHTTPRequestHandler):
             plist = plistlib.loads(body)
             url = plist.get("Content-Location") or plist.get("url")
             if url and self.on_url:
-                log.debug("AirPlay action captured URL: %s", url)
-                cls = type(self)
-                cls._captured = True
-                self.on_url(url)
-                if self.on_play:
-                    cls._submit_callback(self.on_play)
+                if is_safe_cast_url(url):
+                    log.debug("AirPlay action captured URL: %s", url)
+                    cls = type(self)
+                    cls._captured = True
+                    self.on_url(url)
+                    if self.on_play:
+                        cls._submit_callback(self.on_play)
+                else:
+                    log.warning("AirPlay action rejected unsafe media URL: %r", url)
         except Exception:
             pass
         self._respond(200, b"")
@@ -432,6 +439,7 @@ class AirPlayReceiver:
         audio_output: str | None = None,
         audio_duration: float | None = None,
         bind_ip: str | None = None,
+        zeroconf: Zeroconf | None = None,
     ):
         self._name = friendly_name
         self._ip = local_ip
@@ -443,7 +451,9 @@ class AirPlayReceiver:
         # Only bind to the selected interface; ``local_ip`` may be the
         # auto-detected address, which should not restrict the listener.
         self._bind_ip = bind_ip
+        self._shared_zc: Zeroconf | None = zeroconf
         self._zc: Zeroconf | None = None
+        self._owns_zc: bool = False
         self._info: ServiceInfo | None = None
         self._server: ReceiverHTTPServer | None = None
         self._audio_cap: AudioCapture | None = None
@@ -509,7 +519,12 @@ class AirPlayReceiver:
             },
         )
         try:
-            self._zc = Zeroconf(interfaces=[self._ip])
+            if self._shared_zc is not None:
+                self._zc = self._shared_zc
+                self._owns_zc = False
+            else:
+                self._zc = Zeroconf(interfaces=[self._ip])
+                self._owns_zc = True
             try:
                 self._zc.register_service(self._info)
                 log.debug("AirPlay advertised on %s:%d", self._ip, self._port)
@@ -542,8 +557,10 @@ class AirPlayReceiver:
             except Exception:
                 log.debug("AirPlay: unregister failed", exc_info=True)
             finally:
-                self._zc.close()
+                if self._owns_zc:
+                    self._zc.close()
                 self._zc = None
+                self._owns_zc = False
                 self._info = None
         if self._server is not None:
             self._server.shutdown()

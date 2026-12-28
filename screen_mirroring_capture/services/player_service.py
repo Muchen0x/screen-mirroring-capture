@@ -15,7 +15,9 @@ from pathlib import Path
 from typing import Callable
 
 from ..media import _NO_WINDOW, _is_safe_media_url, _log_stderr
+from ..media_types import parse_media_target
 from ..storage import (
+    IPC_MODE_SWITCH,
     _find_player_executable,
     _get_ipc_mode,
     _get_player_manual_protocol,
@@ -151,10 +153,26 @@ class PlayerService:
             self.playlist_path = Path(name)
         lines = ["#EXTM3U"]
         for entry in playlist_urls:
-            safe_url = self._sanitize_m3u_line(entry.get("url", ""))
+            target = ""
+            if entry.get("recorded"):
+                out_path = str(entry.get("output") or "").strip()
+                try:
+                    if out_path and Path(out_path).is_file():
+                        target = out_path
+                except OSError:
+                    pass
+            if not target:
+                target = str(entry.get("url") or "")
+            safe_url = self._sanitize_m3u_line(target)
             if not safe_url:
                 continue
-            title = self._sanitize_m3u_line(entry.get("remark") or safe_url)
+            try:
+                parse_media_target(safe_url, allow_local=True, allow_loopback=True)
+            except ValueError:
+                log.debug("跳过写入播放列表的不安全条目: %r", safe_url)
+                continue
+            title_raw = entry.get("remark") or (Path(safe_url).name if entry.get("recorded") else safe_url)
+            title = self._sanitize_m3u_line(title_raw)
             lines.append(f"#EXTINF:-1,{title}")
             lines.append(safe_url)
         try:
@@ -180,8 +198,6 @@ class PlayerService:
             return None
         path_or_cmd = _get_player_path(entry)
         protocol = _get_player_manual_protocol(entry) if manual else _get_player_protocol(entry)
-        if config.get("force_direct", False):
-            protocol = "direct"
 
         player_path = self._find_executable(path_or_cmd)
         if not player_path:
@@ -254,18 +270,72 @@ class PlayerService:
             fh.write(payload)
             fh.flush()
 
+    @staticmethod
+    def _switch_mpv_pipe(pipe_path: str, url: str) -> None:
+        """Append *url* to mpv playlist without clearing it, then jump immediately to it."""
+        cmd_append = (
+            json.dumps({"command": ["loadfile", url, "append"], "request_id": 1}, ensure_ascii=False).encode("utf-8")
+            + b"\n"
+        )
+        cmd_count = (
+            json.dumps({"command": ["get_property", "playlist-count"], "request_id": 2}, ensure_ascii=False).encode("utf-8")
+            + b"\n"
+        )
+        with open(pipe_path, "r+b", buffering=0) as fh:
+            fh.write(cmd_append + cmd_count)
+            fh.flush()
+            target_idx: int | None = None
+            for _ in range(64):
+                raw = fh.readline()
+                if not raw:
+                    break
+                try:
+                    msg = json.loads(raw.decode("utf-8", errors="replace"))
+                except Exception:
+                    continue
+                if isinstance(msg, dict) and msg.get("request_id") == 2:
+                    data = msg.get("data")
+                    if isinstance(data, int) and data > 0:
+                        target_idx = data - 1
+                    break
+            if target_idx is not None:
+                cmd_pos = (
+                    json.dumps(
+                        {"command": ["set_property", "playlist-pos", target_idx], "request_id": 3},
+                        ensure_ascii=False,
+                    ).encode("utf-8")
+                    + b"\n"
+                )
+                cmd_play = (
+                    json.dumps(
+                        {"command": ["set_property", "pause", False], "request_id": 4},
+                        ensure_ascii=False,
+                    ).encode("utf-8")
+                    + b"\n"
+                )
+                fh.write(cmd_pos + cmd_play)
+                fh.flush()
+
     def mpv_ipc_append(self, url: str, mode: str, *, timeout: float | None = None) -> bool:
         if sys.platform != "win32" or not self.ipc_pipe:
             return False
         pipe_path = fr"\\.\pipe\{self.ipc_pipe}"
-        payload = json.dumps({"command": ["loadfile", url, mode]}, ensure_ascii=False).encode("utf-8") + b"\n"
+        is_switch = mode == IPC_MODE_SWITCH
+        payload = (
+            b""
+            if is_switch
+            else json.dumps({"command": ["loadfile", url, mode]}, ensure_ascii=False).encode("utf-8") + b"\n"
+        )
         wait_sec = self.MPV_IPC_TIMEOUT_SEC if timeout is None else max(0.01, float(timeout))
         done = threading.Event()
         ok_box = [False]
 
         def _writer() -> None:
             try:
-                self._write_mpv_pipe(pipe_path, payload)
+                if is_switch:
+                    self._switch_mpv_pipe(pipe_path, url)
+                else:
+                    self._write_mpv_pipe(pipe_path, payload)
                 ok_box[0] = True
             except Exception:
                 log.debug("mpv IPC 写入失败 (%s)", pipe_path, exc_info=True)
@@ -288,7 +358,7 @@ class PlayerService:
         manual: bool,
     ) -> bool:
         """Launch a player for url/playlist according to configured policy."""
-        if not _is_safe_media_url(url):
+        if not _is_safe_media_url(url, allow_local=True, allow_loopback=True):
             log.warning("拒绝播放不安全 URL: %r", url)
             return False
         self.prune_exited_procs()
@@ -321,22 +391,29 @@ class PlayerService:
                         fr"--input-ipc-server=\\.\pipe\{self.ipc_pipe}",
                         "--idle=yes",
                         "--keep-open=yes",
+                        "--",
                         target_arg,
                     ]
                     self.player_proc = self._spawn_mpv(cmd, f"{tag} {player_name}")
                 else:
-                    cmd = [plan.player_path, target_arg]
-                    if "ffplay" in plan.stem:
-                        cmd.insert(1, "-nostats")
+                    if "mpv" in plan.stem or "vlc" in plan.stem:
+                        cmd = [plan.player_path, "--", target_arg]
+                    else:
+                        cmd = [plan.player_path, target_arg]
+                        if "ffplay" in plan.stem:
+                            cmd.insert(1, "-nostats")
                     proc = self._spawn(cmd, f"{tag} {player_name}")
                     if manual:
                         self.manual_procs.append(proc)
                     else:
                         self.player_proc = proc
             else:
-                cmd = [plan.player_path, url]
-                if "ffplay" in plan.stem:
-                    cmd.insert(1, "-nostats")
+                if "mpv" in plan.stem or "vlc" in plan.stem:
+                    cmd = [plan.player_path, "--", url]
+                else:
+                    cmd = [plan.player_path, url]
+                    if "ffplay" in plan.stem:
+                        cmd.insert(1, "-nostats")
                 proc = self._spawn(cmd, f"{tag} {player_name}")
                 if manual:
                     self.manual_procs.append(proc)
@@ -353,7 +430,7 @@ class PlayerService:
 
         Returns (ok, error_reason).
         """
-        if not _is_safe_media_url(url):
+        if not _is_safe_media_url(url, allow_local=True, allow_loopback=True):
             log.warning("拒绝单次播放不安全 URL: %r", url)
             return False, "invalid_url"
         self.prune_exited_procs()
@@ -364,9 +441,13 @@ class PlayerService:
         if not player_path:
             return False, "executable_not_found"
         try:
-            cmd = [player_path, url]
-            if "ffplay" in Path(player_path).stem.lower():
-                cmd.insert(1, "-nostats")
+            stem = Path(player_path).stem.lower()
+            if "mpv" in stem or "vlc" in stem:
+                cmd = [player_path, "--", url]
+            else:
+                cmd = [player_path, url]
+                if "ffplay" in stem:
+                    cmd.insert(1, "-nostats")
             proc = self._spawn(cmd, f"单次 {player_name}")
             self.manual_procs.append(proc)
             return True, ""

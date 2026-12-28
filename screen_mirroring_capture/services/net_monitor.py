@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import logging
 import threading
 import time
+from dataclasses import dataclass
 from typing import Callable
 
 from ..net import get_lan_ip, list_adapters
@@ -167,13 +167,13 @@ class NetworkHealthMonitor:
                     drift_sec=0.0,
                     detail=f"检测到局域网切换：{old_ip} → {new_ip}",
                 )
-            elif old_adapters and new_adapters and new_adapters != old_adapters and new_ip != old_ip:
+            elif old_adapters and new_adapters and new_adapters != old_adapters:
                 event = NetworkChangeEvent(
                     kind="network_changed",
                     old_ip=old_ip,
-                    new_ip=new_ip,
+                    new_ip=new_ip or old_ip,
                     drift_sec=0.0,
-                    detail=f"检测到网卡配置变化（当前 IP：{new_ip or '未知'}）",
+                    detail=f"检测到网卡配置变化（当前 IP：{new_ip or old_ip or '未知'}）",
                 )
 
         if event is not None:

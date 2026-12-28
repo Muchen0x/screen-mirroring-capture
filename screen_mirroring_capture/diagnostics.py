@@ -2,25 +2,26 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
-from datetime import datetime
 import json
 import os
-from pathlib import Path
 import platform
 import re
 import shutil
 import socket
 import sys
+import zipfile
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass, field
+from datetime import datetime
+from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
-import zipfile
 
 from . import PROTOCOLS
 from .net import get_lan_ip, list_adapters
 from .storage import (
-    LOG_DIR,
     _DEFAULT_PORTS,
+    LOG_DIR,
     _find_tool,
     _load_config,
     _load_history,
@@ -284,7 +285,7 @@ def _is_vpn_or_virtual_adapter(name: str) -> bool:
     return bool(_VPN_TOKEN_RE.search(low))
 
 
-def check_ssdp_udp_1900() -> DiagnosticItem:
+def check_ssdp_udp_1900(*, ssdp_active: bool = False) -> DiagnosticItem:
     """Probe UDP 1900 (SSDP) availability and detect potential SSDP Discovery conflicts."""
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
@@ -311,6 +312,14 @@ def check_ssdp_udp_1900() -> DiagnosticItem:
             sock.close()
         except OSError:
             pass
+
+    if ssdp_active:
+        return DiagnosticItem(
+            id="ssdp_udp_1900",
+            name="UDP 1900 (SSDP)",
+            status="ok",
+            detail="本程序 DLNA 正在监听 UDP 1900",
+        )
 
     # Secondary exclusive check on Windows to detect shared UDP 1900 (e.g. SSDP Discovery)
     if sys.platform == "win32" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
@@ -405,7 +414,12 @@ def _probe_tcp_port_free(port: int, bind_ip: str = "") -> tuple[bool, str]:
     return True, ""
 
 
-def check_protocol_ports(config: dict[str, Any] | None = None, bind_ip: str = "") -> list[DiagnosticItem]:
+def check_protocol_ports(
+    config: dict[str, Any] | None = None,
+    bind_ip: str = "",
+    *,
+    active_ports: Mapping[str, int] | None = None,
+) -> list[DiagnosticItem]:
     """Probe TCP listening availability for configured DLNA/AirPlay/Cast ports."""
     cfg = config if config is not None else _load_config()
     saved_protos = cfg.get("protocols", {}) if isinstance(cfg, dict) else {}
@@ -424,6 +438,17 @@ def check_protocol_ports(config: dict[str, Any] | None = None, bind_ip: str = ""
                     name=f"{labels.get(proto, proto.upper())} 端口 (TCP {port})",
                     status="ok",
                     detail=f"协议已禁用，跳过端口 {port} 检测",
+                )
+            )
+            continue
+
+        if active_ports and active_ports.get(proto) == port:
+            items.append(
+                DiagnosticItem(
+                    id=f"port_{proto}",
+                    name=f"{labels.get(proto, proto.upper())} 端口 (TCP {port})",
+                    status="ok",
+                    detail=f"本程序正在监听中 (TCP {port})",
                 )
             )
             continue
@@ -530,6 +555,7 @@ def run_diagnostics(
     config: dict[str, Any] | None = None,
     *,
     bind_ip: str = "",
+    active_ports: Mapping[str, int] | None = None,
 ) -> DiagnosticReport:
     """Run all LAN discovery and runtime environment self-checks."""
     cfg = config if config is not None else _load_config()
@@ -541,9 +567,9 @@ def run_diagnostics(
             effective_ip = ""
 
     items: list[DiagnosticItem] = [
-        check_ssdp_udp_1900(),
+        check_ssdp_udp_1900(ssdp_active=bool(active_ports and "dlna" in active_ports)),
         check_mdns_availability(),
-        *check_protocol_ports(cfg, bind_ip=bind_ip),
+        *check_protocol_ports(cfg, bind_ip=bind_ip, active_ports=active_ports),
         check_vpn_virtual_adapters(),
         *check_media_tools(),
     ]
@@ -563,6 +589,8 @@ def export_diagnostics_bundle(
     history: list[dict[str, Any]] | None = None,
     log_dir: Path | None = None,
     report: DiagnosticReport | None = None,
+    bind_ip: str = "",
+    active_ports: Mapping[str, int] | None = None,
     max_log_lines: int = 500,
 ) -> Path:
     """Export a redacted ``.zip`` diagnostics bundle atomically and return its path."""
@@ -582,21 +610,19 @@ def export_diagnostics_bundle(
 
     cfg = config if config is not None else _load_config()
     hist = history if history is not None else _load_history()
-    rep = report if report is not None else run_diagnostics(cfg)
+    rep = report if report is not None else run_diagnostics(cfg, bind_ip=bind_ip, active_ports=active_ports)
 
     redacted_report = redact_data(rep.to_dict())
     redacted_config = redact_data(cfg)
     redacted_history = redact_data(hist)
 
-    # Read recent logs from target_log_dir
-    recent_log_lines: list[str] = []
-    history_log = target_log_dir / "history.log"
-    if history_log.is_file():
-        if target_log_dir == LOG_DIR:
-            recent_log_lines = _load_recent_logs(max_log_lines)
-        else:
-            raw_lines = history_log.read_text(encoding="utf-8", errors="replace").splitlines()
-            recent_log_lines = raw_lines[-max_log_lines:]
+    # Read recent logs from target_log_dir: include active session_*.log,
+    # archived sessions/session_*.log, and legacy history.log.
+    recent_log_lines = _load_recent_logs(
+        max_log_lines,
+        log_dir=target_log_dir,
+        include_active_sessions=True,
+    )
     redacted_logs = redact_text("\n".join(recent_log_lines))
 
     crash_content: str | None = None

@@ -10,6 +10,14 @@ import threading
 from datetime import datetime
 from urllib.parse import urlsplit
 
+from .media_types import (
+    FFMPEG_LOCAL_PROTOCOL_WHITELIST,
+    FFMPEG_REMOTE_PROTOCOL_WHITELIST,
+    LocalMediaFile,
+    RemoteStreamUrl,
+    parse_media_target,
+    parse_remote_stream_url,
+)
 from .storage import _find_tool
 
 log = logging.getLogger(__name__)
@@ -95,21 +103,40 @@ def _detect_format(url: str) -> tuple[str, str]:
     return ".mp4", "MP4"
 
 
-def _is_safe_media_url(url: str) -> bool:
-    """Reject empty, option-like ('-...') or control-character URLs before spawning subprocesses."""
-    if not isinstance(url, str):
+def _is_safe_media_url(
+    url: str,
+    *,
+    allow_local: bool = False,
+    allow_loopback: bool = True,
+) -> bool:
+    """Validate a media target via typed RemoteStreamUrl / LocalMediaFile trust boundary."""
+    try:
+        parse_media_target(url, allow_local=allow_local, allow_loopback=allow_loopback)
+        return True
+    except ValueError:
         return False
-    if any(ch in url for ch in ("\r", "\n", "\x00")):
-        return False
-    cleaned = url.strip()
-    if not cleaned or cleaned.startswith("-"):
-        return False
-    return True
+
+
+def _ffprobe_input_args(target: RemoteStreamUrl | LocalMediaFile) -> list[str]:
+    if isinstance(target, LocalMediaFile):
+        return ["-protocol_whitelist", FFMPEG_LOCAL_PROTOCOL_WHITELIST]
+    return [
+        "-protocol_whitelist",
+        FFMPEG_REMOTE_PROTOCOL_WHITELIST,
+        "-rw_timeout",
+        "15000000",
+        "-allowed_extensions",
+        "ALL",
+        "-extension_picky",
+        "0",
+    ]
 
 
 def _get_duration(url: str) -> tuple[float | None, str]:
-    """Get duration of a URL using ffprobe."""
-    if not _is_safe_media_url(url):
+    """Get duration of a URL or local media file using ffprobe."""
+    try:
+        target = parse_media_target(url, allow_local=True, allow_loopback=True)
+    except ValueError:
         log.debug("ffprobe _get_duration rejected unsafe url: %r", url)
         return None, "未知"
     try:
@@ -123,12 +150,9 @@ def _get_duration(url: str) -> tuple[float | None, str]:
             "-print_format",
             "json",
             "-show_format",
-            "-allowed_extensions",
-            "ALL",
-            "-extension_picky",
-            "0",
+            *_ffprobe_input_args(target),
             "-i",
-            url,
+            target.raw,
         ]
         result = subprocess.run(
             cmd, capture_output=True, text=True, timeout=15, creationflags=_NO_WINDOW
@@ -201,7 +225,9 @@ def _get_stream_info(url: str) -> dict:
 
     Returns {} on parse failure, or {"error": msg} when ffprobe is unavailable.
     """
-    if not _is_safe_media_url(url):
+    try:
+        target = parse_media_target(url, allow_local=True, allow_loopback=True)
+    except ValueError:
         log.debug("ffprobe _get_stream_info rejected unsafe url: %r", url)
         return {}
     try:
@@ -216,12 +242,9 @@ def _get_stream_info(url: str) -> dict:
             "json",
             "-show_format",
             "-show_streams",
-            "-allowed_extensions",
-            "ALL",
-            "-extension_picky",
-            "0",
+            *_ffprobe_input_args(target),
             "-i",
-            url,
+            target.raw,
         ]
         result = subprocess.run(
             cmd, capture_output=True, text=True, timeout=15, creationflags=_NO_WINDOW
@@ -274,8 +297,8 @@ def _parse_stream_info(data: dict) -> dict:
 def _make_playlist_item(url: str, info: dict | None = None, remark: str = "") -> dict:
     """Build a playlist item from already-known metadata.
 
-    This performs *no* I/O: it must stay cheap because it is called from Tk
-    callbacks.  Missing metadata is filled in later by an async ffprobe pass.
+    This performs *no* I/O: it must stay cheap because it is called from UI
+    callbacks. Missing metadata is filled in later by an async ffprobe pass.
     """
     info = info or {}
     return {
@@ -331,28 +354,34 @@ def _parse_ffmpeg_progress(line: str) -> dict | None:
 def _build_record_cmd(
     ffmpeg: str, url: str, output: str, duration: float | None = None
 ) -> list[str]:
-    """Build the ffmpeg command line for recording a stream.
+    """Build the ffmpeg command line for recording a remote stream.
 
     `-fflags nobuffer` is intentionally not used: recent ffmpeg builds (e.g.
     2026-07 nightly) make `-c copy` recordings empty or truncated with it
     (0 packets muxed even though input demuxes fine).
     """
-    if not _is_safe_media_url(url):
-        raise ValueError(f"不安全的流地址：{url!r}")
+    try:
+        target = parse_remote_stream_url(url, allow_loopback=True)
+    except ValueError as exc:
+        raise ValueError(f"不安全的流地址：{url!r} ({exc})") from exc
     cmd = [
         ffmpeg,
         "-hide_banner",
         "-loglevel",
         "info",
         "-stats",
+        "-protocol_whitelist",
+        FFMPEG_REMOTE_PROTOCOL_WHITELIST,
+        "-rw_timeout",
+        "15000000",
         "-thread_queue_size",
         "512",
         "-i",
-        url,
+        target.raw,
         "-c",
         "copy",
     ]
-    if urlsplit(url).path.lower().endswith((".m3u8", ".m3u")):
+    if urlsplit(target.raw).path.lower().endswith((".m3u8", ".m3u")):
         cmd[1:1] = [
             "-allowed_extensions",
             "ALL",
@@ -373,5 +402,8 @@ def _build_record_cmd(
         ]
     if duration:
         cmd += ["-t", str(duration)]
+    # Crash-safe fragmented MP4/MOV so killed/interrupted recordings remain playable.
+    if output.lower().endswith((".mp4", ".mov", ".m4v")):
+        cmd += ["-movflags", "+frag_keyframe+empty_moov+default_base_moof"]
     cmd += ["-y", output]
     return cmd
