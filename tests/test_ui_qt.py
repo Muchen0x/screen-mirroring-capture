@@ -30,9 +30,9 @@ from screen_mirroring_capture.ui.controls import (
     WheelSelector,
 )
 from screen_mirroring_capture.ui.dialogs import (
-    _PlayerEditDialog,
     PortsDialog,
     RecordDialog,
+    _PlayerEditDialog,
     validate_windows_filename,
 )
 from screen_mirroring_capture.ui.flyout import SettingsFlyout, _clamp_to_screen
@@ -181,11 +181,13 @@ class TestQtControls(unittest.TestCase):
         w.deleteLater()
 
     def test_flyout_shows_concrete_default_save_dir(self) -> None:
+        from screen_mirroring_capture.storage import default_videos_dir
+
         fly = SettingsFlyout({}, {"save_dir": ""})
         texts = [lbl.text() for lbl in fly.findChildren(QLabel)]
         self.assertNotIn("默认", texts)
-        expected_dir = str(Path.home() / "Videos")
-        self.assertTrue(any("Videos" in t for t in texts))
+        expected_dir = default_videos_dir()
+        self.assertTrue(any(t.endswith(expected_dir[-6:]) for t in texts))
         tooltips = [child.toolTip() for child in fly.findChildren(QWidget) if child.toolTip()]
         self.assertTrue(any(expected_dir in tip for tip in tooltips))
         fly.deleteLater()
@@ -278,14 +280,18 @@ class TestMainWindowAndDialogs(unittest.TestCase):
                 w.show()
                 QCoreApplication.processEvents()
 
-                # Independent queue window toggles open & closed cleanly
+                # Default: queue is shown in bottom slot, log UI is hidden
+                self.assertTrue(w._bottom_visible)
+                self.assertEqual(w._bottom_panel_kind, "queue")
                 self.assertFalse(w.is_queue_window_visible)
+                self.assertFalse(w._log_visible)
+                self.assertFalse(w._btn_log_toggle.isVisible())
                 w._toggle_queue_window()
                 QCoreApplication.processEvents()
-                self.assertTrue(w.is_queue_window_visible)
+                self.assertFalse(w._bottom_visible)
                 w._toggle_queue_window()
                 QCoreApplication.processEvents()
-                self.assertFalse(w.is_queue_window_visible)
+                self.assertTrue(w._bottom_visible)
 
                 # Capture a stream URL
                 url = _test_stream("live/stream.m3u8")
@@ -294,9 +300,12 @@ class TestMainWindowAndDialogs(unittest.TestCase):
                 self.assertEqual(w._current_url, url)
                 self.assertEqual(len(w._playlist_urls), 1)
                 self.assertTrue(w._btn_copy.isEnabled())
-                self.assertTrue(w._btn_record.isEnabled())
+                self.assertTrue(w._lbl_stream_info.record_button.isEnabled())
 
-                # Toggle log drawer collapse & expand
+                # Enable log UI switch & toggle log popup closed/open
+                w._set_log_panel_visible(True)
+                QCoreApplication.processEvents()
+                self.assertTrue(w._btn_log_toggle.isVisible())
                 self.assertTrue(w._log_visible)
                 w._toggle_log_panel()
                 QCoreApplication.processEvents()
@@ -485,10 +494,20 @@ class TestMainWindowAndDialogs(unittest.TestCase):
                 self.assertTrue(worker_done.is_set())
                 self.assertFalse(w._recording)
                 self.assertIsNone(w._record_proc)
-                # Progress parsed time=30s / 60s = 50%, size=2.00 MB, speed=1.00x
+                # Progress uses dot separator, shows total duration (without elapsed time), size/total, and no raw ffmpeg 'x' multiplier
                 self.assertTrue(
-                    any(pct == 50 and "2.00 MB" in info and "1.00x" in info for info, pct in observed_progress)
+                    any(
+                        pct == 50
+                        and "录制中 · " in info
+                        and " | " not in info
+                        and "00:30" not in info
+                        and "01:00" in info
+                        and "2.00 MB / 4.00 MB" in info
+                        and "1.00x" not in info
+                        for info, pct in observed_progress
+                    )
                 )
+                self.assertTrue(w._lbl_rec_info.wordWrap())
                 # Completion message formatted 2048 bytes as 2 KB
                 self.assertIn("2 KB", w._lbl_rec_info.text())
 
@@ -696,6 +715,7 @@ class TestMainWindowAndDialogs(unittest.TestCase):
     def test_player_bar_drag_reorder_right_click_edit_delete_and_add_icon(self) -> None:
         """Player bar supports trailing '+' icon, long-press drag reorder, and inline edit/delete."""
         from PySide6.QtCore import QPointF
+
         from screen_mirroring_capture.ui.controls import AddPlayerButton, PlayerIconButton
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -820,9 +840,9 @@ class TestMainWindowAndDialogs(unittest.TestCase):
                 new_keys = list(w._config["players"].keys())
                 self.assertEqual(new_keys[row1_idx], "P0")
 
-                # Titlebar houses record button next to more; Hero no longer has standalone auto-play chip
+                # Titlebar no longer houses a standalone record button; Hero no longer has standalone auto-play chip
                 self.assertFalse(hasattr(w, "_auto_play_chip"))
-                self.assertIs(w._btn_record.parent(), w.title_bar)
+                self.assertFalse(hasattr(w, "_btn_record"))
 
                 # Setting auto_play_player enables auto-play; clearing cancels it
                 w._set_auto_play_player("P1")
@@ -893,7 +913,6 @@ class TestPhaseBPolishAndResilience(unittest.TestCase):
         calls: list[tuple[str, object]] = []
         state = {
             "manual_kill_prev": False,
-            "force_direct": False,
             "auto_dedupe": False,
             "mpv_ipc_mode": "append-play",
             "audio_record": False,
@@ -905,7 +924,6 @@ class TestPhaseBPolishAndResilience(unittest.TestCase):
             "edit_ports": lambda: None,
             "set_auto_play_player": lambda v: calls.append(("auto_player", v)),
             "toggle_manual_kill": lambda v: calls.append(("manual_kill", v)),
-            "toggle_force_direct": lambda v: calls.append(("force_direct", v)),
             "toggle_auto_dedupe": lambda v: calls.append(("auto_dedupe", v)),
             "set_ipc_mode": lambda v: calls.append(("ipc", v)),
             "edit_debounce": lambda: None,
@@ -918,16 +936,12 @@ class TestPhaseBPolishAndResilience(unittest.TestCase):
         fly = SettingsFlyout(callbacks, state)
         self.assertTrue(bool(fly.windowFlags() & Qt.NoDropShadowWindowHint))
         row_texts = [lbl.text() for lbl in fly.findChildren(QLabel)]
-        for removed in ("设备名称", "协议端口与默认", "自动播放目标", "播放策略"):
+        for removed in ("设备名称", "协议端口与默认", "自动播放目标", "播放策略", "全局直连"):
             self.assertNotIn(removed, row_texts)
         self.assertIn("手动播放时杀旧进程", row_texts)
-        self.assertIn("全局直连", row_texts)
         fly._sync_toggle("manual_kill_prev", "toggle_manual_kill", True)
-        fly._sync_toggle("force_direct", "toggle_force_direct", True)
         self.assertTrue(fly._state["manual_kill_prev"])
-        self.assertTrue(fly._state["force_direct"])
         self.assertIn(("manual_kill", True), calls)
-        self.assertIn(("force_direct", True), calls)
         fly.close()
         fly.deleteLater()
 
@@ -1270,8 +1284,8 @@ class TestPhaseBPolishAndResilience(unittest.TestCase):
         self.assertEqual(tip, format_item_tooltip(sl._model.item_at(0)))
         tip_lines = tip.splitlines()
         self.assertEqual(tip_lines[0], "备注：测试备注")
-        self.assertEqual(tip_lines[-1], "时间：2026-12-25 23:15:00")
-        url_lines = tip_lines[1:-1]
+        self.assertEqual(tip_lines[1], "时间：2026-12-25 23:15:00")
+        url_lines = tip_lines[2:]
         self.assertGreater(len(url_lines), 1)
         self.assertLessEqual(len(url_lines), 5)
         self.assertTrue(all(len(ln) <= 56 for ln in url_lines))
@@ -1280,11 +1294,12 @@ class TestPhaseBPolishAndResilience(unittest.TestCase):
     def test_queue_window_magnetic_docking_and_lifecycle(self) -> None:
         """QueueWindow supports PotPlayer-style magnetic docking, detent hysteresis, and MainWindow sync."""
         from PySide6.QtCore import QRect
+
         from screen_mirroring_capture.ui.queue_window import (
+            WMSZ_BOTTOM,
             DockEdge,
             QueueWindow,
             SnapAxisState,
-            WMSZ_BOTTOM,
             compute_docked_bounds,
             detect_dock,
             resolve_initial_bounds,
@@ -1295,9 +1310,9 @@ class TestPhaseBPolishAndResilience(unittest.TestCase):
         main_r = QRect(200, 150, 540, 460)  # right=740, bottom=610
         work = [QRect(0, 0, 1920, 1040)]
 
-        # 1. Default initial placement docks 0px flush on right edge, top aligned
+        # 1. Default initial placement docks 0px flush on right edge, top aligned & same height as main window
         init_r = resolve_initial_bounds(None, main_r, work)
-        self.assertEqual(init_r, QRect(740, 150, QueueWindow.DEFAULT_WIDTH, QueueWindow.DEFAULT_HEIGHT))
+        self.assertEqual(init_r, QRect(740, 150, QueueWindow.DEFAULT_WIDTH, main_r.height()))
         edge, off = detect_dock(init_r, main_r)
         self.assertEqual(edge, DockEdge.RIGHT)
         self.assertEqual(off, 0)
@@ -1305,7 +1320,7 @@ class TestPhaseBPolishAndResilience(unittest.TestCase):
         # 2. Compute docked bounds when main window moves
         moved_main = QRect(320, 210, 540, 460)
         follow_r = compute_docked_bounds(moved_main, init_r.size(), edge, off)
-        self.assertEqual(follow_r, QRect(860, 210, QueueWindow.DEFAULT_WIDTH, QueueWindow.DEFAULT_HEIGHT))
+        self.assertEqual(follow_r, QRect(860, 210, QueueWindow.DEFAULT_WIDTH, main_r.height()))
 
         # 3. Magnetic move snap: enter at <=10px, hold detent inside <22px, break at >=22px
         ax, ay = SnapAxisState(), SnapAxisState()
@@ -1337,7 +1352,10 @@ class TestPhaseBPolishAndResilience(unittest.TestCase):
                 QCoreApplication.processEvents()
                 self.assertFalse(w.is_queue_window_visible)
 
-                w._toggle_queue_window()
+                # Move queue from default bottom slot to independent popup window, and dock log in bottom slot
+                w._btn_queue_toggle.rightClicked.emit()
+                w._set_log_panel_visible(True)
+                w._btn_log_toggle.rightClicked.emit()
                 QCoreApplication.processEvents()
                 self.assertTrue(w.is_queue_window_visible)
                 self.assertTrue(w._config.get("queue_window_visible"))
@@ -1426,51 +1444,66 @@ class TestPhaseBPolishAndResilience(unittest.TestCase):
                 w.show()
                 QCoreApplication.processEvents()
 
-                # Default: log in bottom slot (visible), queue in popup (hidden)
-                self.assertEqual(w._bottom_panel_kind, "log")
-                self.assertIs(w._log_panel.parentWidget(), w._bottom_slot)
-                self.assertIs(w._stream_list.parentWidget(), w._queue_window.host_widget)
+                # Default: queue in bottom slot (visible), log UI hidden (location=popup)
+                self.assertEqual(w._bottom_panel_kind, "queue")
+                self.assertTrue(w._bottom_visible)
+                self.assertIs(w._stream_list.parentWidget(), w._bottom_slot)
+                self.assertIs(w._log_panel.parentWidget(), w._log_window.host_widget)
+                self.assertFalse(w._btn_log_toggle.isVisible())
+                self.assertFalse(w._log_visible)
                 self.assertEqual(w._queue_window.windowTitle(), "播放队列")
 
                 # 1) Collapsing bottom slot trims MainWindow height to splitter upper edge
                 h_expanded = w.height()
                 sizes_before = w._splitter.sizes()
                 cut_expected = sizes_before[1] + w._splitter.handleWidth()
-                w._toggle_log_panel()
+                w._toggle_queue_window()
                 QCoreApplication.processEvents()
                 self.assertFalse(w._bottom_visible)
                 self.assertEqual(w.height(), max(120, h_expanded - cut_expected))
 
                 # Re-expanding restores height
-                w._toggle_log_panel()
+                w._toggle_queue_window()
                 QCoreApplication.processEvents()
                 self.assertTrue(w._bottom_visible)
                 self.assertGreaterEqual(w.height(), h_expanded - 4)
 
-                # 2) Only log visible (in bottom) -> right-click moves log to popup & trims bottom
-                w._btn_log_toggle.rightClicked.emit()
+                # 2) Enable log UI -> log opens in its own popup while queue stays in bottom
+                w._set_log_panel_visible(True)
                 QCoreApplication.processEvents()
-                self.assertEqual(w._bottom_panel_kind, "queue")
-                self.assertFalse(w._bottom_visible)
-                self.assertTrue(w.is_queue_window_visible)
-                self.assertIs(w._log_panel.parentWidget(), w._queue_window.host_widget)
-                self.assertEqual(w._queue_window.windowTitle(), "日志")
+                self.assertTrue(w._btn_log_toggle.isVisible())
+                self.assertTrue(w._dock_manager.is_log_window_visible)
+                self.assertEqual(w._log_window.windowTitle(), "日志")
                 self.assertFalse(w._log_panel._lbl_title.isVisible())
 
-                # 3) Show queue (now in bottom) -> both visible -> right-click swaps back
-                w._toggle_queue_window()
-                QCoreApplication.processEvents()
-                self.assertTrue(w._bottom_visible)
-                self.assertTrue(w.is_queue_window_visible)
+                # 3) Right-click queue -> moves queue to its own popup; both popup windows open simultaneously
                 w._btn_queue_toggle.rightClicked.emit()
                 QCoreApplication.processEvents()
+                self.assertEqual(w._dock_manager.panel_location("queue"), "popup")
+                self.assertFalse(w._bottom_visible)
+                self.assertTrue(w.is_queue_window_visible)
+                self.assertTrue(w._dock_manager.is_log_window_visible)
+                self.assertEqual(w._queue_window.windowTitle(), "播放队列")
+
+                # 4) Right-click log -> moves log to bottom while queue popup stays open
+                w._btn_log_toggle.rightClicked.emit()
+                QCoreApplication.processEvents()
+                self.assertEqual(w._dock_manager.panel_location("log"), "bottom")
                 self.assertEqual(w._bottom_panel_kind, "log")
                 self.assertTrue(w._bottom_visible)
-                self.assertTrue(w.is_queue_window_visible)
                 self.assertIs(w._log_panel.parentWidget(), w._bottom_slot)
-                self.assertIs(w._stream_list.parentWidget(), w._queue_window.host_widget)
-                self.assertEqual(w._queue_window.windowTitle(), "播放队列")
                 self.assertTrue(w._log_panel._lbl_title.isVisible())
+                self.assertTrue(w.is_queue_window_visible)
+
+                # 5) Right-click queue -> moves queue to bottom; newly moved panel shows, previous bottom (log) hides
+                w._btn_queue_toggle.rightClicked.emit()
+                QCoreApplication.processEvents()
+                self.assertEqual(w._dock_manager.panel_location("queue"), "bottom")
+                self.assertEqual(w._bottom_panel_kind, "queue")
+                self.assertTrue(w._bottom_visible)
+                self.assertIs(w._stream_list.parentWidget(), w._bottom_slot)
+                self.assertFalse(w.is_queue_window_visible)
+                self.assertFalse(w._dock_manager.is_panel_visible("log"))
 
                 w._quitting = True
                 w.close()
@@ -1767,9 +1800,10 @@ class TestPhaseBPolishAndResilience(unittest.TestCase):
                 QCoreApplication.processEvents()
 
                 saved_cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
-                saved_hist = json.loads(hist_file.read_text(encoding="utf-8"))["records"]
+                saved_hist = storage._load_history()
                 self.assertEqual(saved_cfg.get("device_name"), "FlushCheckTV")
                 self.assertTrue(any(r.get("url") == url for r in saved_hist))
+                self.assertTrue(hist_file.with_suffix(".db").is_file())
                 fake_proc.terminate.assert_not_called()
                 fake_proc.kill.assert_not_called()
 
@@ -1961,8 +1995,11 @@ class TestPhaseBPolishAndResilience(unittest.TestCase):
             ev_help_row = QHelpEvent(QEvent.ToolTip, body_pt.toPoint(), view.viewport().mapToGlobal(body_pt.toPoint()))
             self.assertTrue(view._delegate.helpEvent(ev_help_row, view, opt, idx0))
             row_tip = mock_tip.call_args[0][1]
+            from screen_mirroring_capture.ui.theme import wrap_url_lines
+
             self.assertTrue(row_tip.startswith("备注：重点回放\n"))
-            self.assertTrue(row_tip.endswith("\n时间：2026-12-25 22:30:00"))
+            self.assertIn("时间：2026-12-25 22:30:00\n", row_tip)
+            self.assertTrue(row_tip.endswith(wrap_url_lines(sl._model.item_at(0)["url"])))
 
         sl.close()
         sl.deleteLater()
@@ -1975,6 +2012,7 @@ class TestStage26UiRefactor(unittest.TestCase):
         import ast
         import ctypes
         from pathlib import Path
+
         from screen_mirroring_capture.ui import win32_compat
 
         # UI modules must not access global ctypes.windll in executable code
@@ -2060,6 +2098,427 @@ class TestStage26UiRefactor(unittest.TestCase):
             self.assertIn(win._popup_panel_kind, ("queue", "log"))
             self.assertFalse(win.is_queue_window_visible)
             self.assertIsInstance(win._player_bar_ctrl.current_player_button_names(), list)
+        finally:
+            win.close()
+            win.deleteLater()
+            QCoreApplication.processEvents()
+
+    def test_stream_info_bar_borderless_button_and_responsive_position(self):
+        from PySide6.QtGui import QPixmap
+
+        from screen_mirroring_capture.ui.widgets.overlay import StreamInfoBar
+
+        bar = StreamInfoBar()
+        try:
+            # 1) Single-line fit: button sits at far right edge, vertically centered
+            bar.setText("1080p · H.264 · 60fps")
+            bar.resize(360, bar.heightForWidth(360))
+            bar.show()
+            QCoreApplication.processEvents()
+            layout, line_count, req_h, btn_pos = bar._build_layout(360, actual_h=bar.height())
+            self.assertEqual(line_count, 1)
+            self.assertEqual(bar.record_button.pos(), btn_pos)
+            expected_right_x = 360 - bar.BTN_PAD_R - bar.BTN_SIZE
+            self.assertEqual(btn_pos.x(), expected_right_x)
+            self.assertGreaterEqual(btn_pos.y(), 0)
+            self.assertLessEqual(btn_pos.y() + bar.BTN_SIZE, bar.height())
+
+            # 2) Multi-line wrap: button moves to the end of the last line (not pinned at top-right)
+            bar.setText("1920x1080 · H.264 · AAC · 60fps · 8.5Mbps · HLS")
+            narrow_w = 180
+            multi_h = bar.heightForWidth(narrow_w)
+            bar.resize(narrow_w, multi_h)
+            QCoreApplication.processEvents()
+            layout2, line_count2, req_h2, btn_pos2 = bar._build_layout(narrow_w, actual_h=bar.height())
+            self.assertGreaterEqual(line_count2, 2)
+            self.assertGreater(multi_h, req_h)
+            self.assertEqual(bar.record_button.pos(), btn_pos2)
+            # Button stays right-aligned on the last line (or below it if full), never on line 0
+            max_btn_x = narrow_w - bar.BTN_PAD_R - bar.BTN_SIZE
+            self.assertEqual(btn_pos2.x(), max_btn_x)
+            self.assertGreater(btn_pos2.y(), int(layout2.lineAt(0).position().y()))
+            self.assertLessEqual(btn_pos2.x() + bar.BTN_SIZE, narrow_w)
+            self.assertLessEqual(btn_pos2.y() + bar.BTN_SIZE, bar.height())
+
+            # 3) Borderless paintEvent renders cleanly and hover visibly changes output
+            rendered = {}
+            for key, enabled, hovered, pressed in (
+                ("normal", True, False, False),
+                ("hover", True, True, False),
+                ("pressed", True, True, True),
+                ("disabled", False, False, False),
+            ):
+                bar.set_record_enabled(enabled)
+                bar.record_button._hovered = hovered
+                bar.record_button._pressed = pressed
+                pix = QPixmap(bar.record_button.size())
+                pix.fill(Qt.transparent)
+                bar.record_button.render(pix)
+                self.assertFalse(pix.isNull())
+                rendered[key] = pix.toImage()
+            self.assertNotEqual(rendered["normal"], rendered["hover"])
+            self.assertNotEqual(rendered["hover"], rendered["pressed"])
+        finally:
+            bar.close()
+            bar.deleteLater()
+            QCoreApplication.processEvents()
+
+    def test_stream_list_three_tabs_labels_and_recorded_filter(self):
+        sl = StreamListPanel()
+        try:
+            q_items = [{"uid": "q1", "url": _test_stream("live1.m3u8"), "remark": "直播1"}]
+            h_items = [
+                {"id": 1, "url": _test_stream("h1.m3u8"), "remark": "未录", "recorded": False, "output": None},
+                {
+                    "id": 2,
+                    "url": _test_stream("h2.m3u8"),
+                    "remark": "已录",
+                    "recorded": True,
+                    "output": r"C:\Videos\clip_demo.mp4",
+                },
+            ]
+            sl.set_data(
+                queue_items=q_items,
+                history_items=h_items,
+                selected_url="",
+                player_names=["PotPlayer"],
+                ipc_mode="append-play",
+            )
+            self.assertEqual(sl._tabs._buttons["queue"].text(), "本次 (1)")
+            self.assertEqual(sl._tabs._buttons["history"].text(), "历史 (2)")
+            self.assertEqual(sl._tabs._buttons["recorded"].text(), "录制 (1)")
+
+            # Switch to recorded tab: only recorded=True items appear, search matches output filename
+            sl._tabs.set_current("recorded", emit=True)
+            self.assertEqual(sl.visible_count(), 1)
+            self.assertEqual(sl._model.item_at(0)["id"], 2)
+            self.assertTrue(sl._btn_ipc.isHidden())
+            self.assertTrue(sl._btn_dedupe.isHidden())
+            self.assertFalse(sl._search.isHidden())
+
+            sl._search.setText("clip_demo")
+            sl._search_timer.stop()
+            sl._rebuild_rows()
+            self.assertEqual(sl.visible_count(), 1)
+
+            sl._search.setText("not_found_xyz")
+            sl._search_timer.stop()
+            sl._rebuild_rows()
+            self.assertEqual(sl.visible_count(), 0)
+            self.assertIn("暂无匹配的录制记录", sl._empty_label.text())
+
+            # Clear button on recorded tab emits clearRecordedRequested instead of clearRequested
+            clear_rec_hits = []
+            clear_hist_hits = []
+            sl.clearRecordedRequested.connect(lambda: clear_rec_hits.append(True))
+            sl.clearRequested.connect(lambda is_h: clear_hist_hits.append(is_h))
+            sl._btn_clear.click()
+            self.assertEqual(clear_rec_hits, [True])
+            self.assertEqual(clear_hist_hits, [])
+        finally:
+            sl.close()
+            sl.deleteLater()
+            QCoreApplication.processEvents()
+
+    def test_recorded_tooltip_local_play_and_missing_file_reaction(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+
+        from screen_mirroring_capture.ui.main_window import MainWindow
+        from screen_mirroring_capture.ui.stream_list import (
+            DISPLAY_SUB_ROLE,
+            DISPLAY_TITLE_ROLE,
+            FILE_MISSING_ROLE,
+            format_item_tooltip,
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            local_file = Path(tmpdir) / "saved_demo.mp4"
+            local_file.write_bytes(b"fake-mp4")
+            pending_file = Path(tmpdir) / "queued_next.mp4"
+            item = {
+                "id": 99,
+                "url": _test_stream("origin.m3u8"),
+                "remark": "测试录制",
+                "time": "2026-12-28 18:24:58",
+                "resolution": "1280x720",
+                "duration": "02:04",
+                "recorded": True,
+                "output": str(local_file),
+            }
+            pending_item = {
+                "uid": f"pending:0:{pending_file}",
+                "url": _test_stream("queued.m3u8"),
+                "remark": "排队流",
+                "duration": "01:30",
+                "pending": True,
+                "recorded": False,
+                "output": str(pending_file),
+            }
+
+            # Tooltip shows local path, stream info, timestamp, and puts URL on the last line
+            tip_ok = format_item_tooltip(item)
+            tip_lines = tip_ok.splitlines()
+            self.assertIn(f"本地：{local_file}", tip_ok)
+            self.assertIn("流信息：1280x720 · 02:04", tip_ok)
+            self.assertNotIn("不存在", tip_ok)
+            self.assertEqual(tip_lines[-1], item["url"])
+
+            sl = StreamListPanel()
+            win = MainWindow()
+            try:
+                sl._tabs.set_current("recorded", emit=True)
+                sl.set_data(
+                    queue_items=[],
+                    history_items=[item],
+                    selected_url="",
+                    player_names=["PotPlayer"],
+                    ipc_mode="append-play",
+                    pending_recordings=[pending_item],
+                )
+                self.assertEqual(sl._tabs._buttons["recorded"].text(), "录制 (2)")
+                # Pending recording is shown in its own dedicated box above the list
+                self.assertFalse(sl.pending_strip.isHidden())
+                self.assertEqual(sl._lbl_pending_header.text(), "待录制 (1)")
+                self.assertEqual(sl._pending_items_lay.count(), 1)
+                pending_card = sl._pending_items_lay.itemAt(0).widget()
+                self.assertEqual(pending_card.objectName(), "PendingRecCard")
+                from PySide6.QtWidgets import QLabel as _QLabel
+                from PySide6.QtWidgets import QProgressBar as _QProgressBar
+                pending_labels = [lbl.text() for lbl in pending_card.findChildren(_QLabel)]
+                self.assertTrue(any("queued_next.mp4" in t for t in pending_labels))
+                self.assertTrue(any("等待录制" in t for t in pending_labels))
+                self.assertEqual(len(pending_card.findChildren(_QProgressBar)), 1)
+                self.assertIn("状态：待录制", pending_card.toolTip())
+                self.assertEqual(pending_card.toolTip().splitlines()[-1], pending_item["url"])
+
+                # Row 0 of the recorded list view shows filename as card title
+                idx = sl._model.index(0, 0)
+                self.assertFalse(bool(idx.data(FILE_MISSING_ROLE)))
+                self.assertEqual(str(idx.data(DISPLAY_TITLE_ROLE)), "saved_demo.mp4")
+                self.assertNotIn("文件缺失", str(idx.data(DISPLAY_SUB_ROLE)))
+
+                # History tab keeps the stream URL/remark as title rather than the recorded filename
+                sl.switch_to_tab("history")
+                hist_idx = sl._model.index(0, 0)
+                self.assertNotEqual(str(hist_idx.data(DISPLAY_TITLE_ROLE)), "saved_demo.mp4")
+                self.assertEqual(str(hist_idx.data(DISPLAY_TITLE_ROLE)), "测试录制")
+                sl.switch_to_tab("recorded")
+
+                # Existing file: on_list_item_play dispatches the local file path directly
+                win._config["players"] = {"PotPlayer": {"path": "PotPlayerMini64.exe"}}
+                with patch.object(win._player_bar_ctrl, "play_single_url", return_value=True) as mock_play:
+                    win._capture_ctrl.on_list_item_play(item)
+                    mock_play.assert_called_once_with("PotPlayer", str(local_file))
+
+                # Delete the local file -> live tooltip/row status and playback reaction must update
+                local_file.unlink()
+                tip_missing = format_item_tooltip(item)
+                self.assertIn(f"本地：{local_file}（文件不存在或已移动）", tip_missing)
+                self.assertTrue(bool(idx.data(FILE_MISSING_ROLE)))
+                self.assertIn("文件缺失", str(idx.data(DISPLAY_SUB_ROLE)))
+                self.assertIn("不存在", str(idx.data(Qt.ToolTipRole)))
+
+                # Missing file + user declines fallback -> do not call play_single_url
+                with (
+                    patch("screen_mirroring_capture.ui.main_window.ask_yes_no", return_value=False) as mock_ask,
+                    patch.object(win._player_bar_ctrl, "play_single_url", return_value=True) as mock_play,
+                ):
+                    win._capture_ctrl.on_list_item_play(item)
+                    mock_ask.assert_called_once()
+                    mock_play.assert_not_called()
+
+                # Missing file + user accepts fallback -> play original online URL
+                with (
+                    patch("screen_mirroring_capture.ui.main_window.ask_yes_no", return_value=True) as mock_ask,
+                    patch.object(win._player_bar_ctrl, "play_single_url", return_value=True) as mock_play,
+                ):
+                    win._capture_ctrl.on_list_item_play(item)
+                    mock_ask.assert_called_once()
+                    mock_play.assert_called_once_with("PotPlayer", item["url"])
+
+                # open_recorded_item reacts with toast when file is deleted
+                with (
+                    patch.object(win._player_bar_ctrl, "_reveal_recorded_path", return_value=True),
+                    patch.object(win._toast, "show_message") as mock_toast,
+                ):
+                    win._player_bar_ctrl.open_recorded_item(item)
+                    mock_toast.assert_called_once_with("本地文件已删除或移动，已打开所在目录")
+            finally:
+                sl.close()
+                sl.deleteLater()
+                win.close()
+                win.deleteLater()
+                QCoreApplication.processEvents()
+
+    def test_recording_strip_hosted_in_recorded_tab_and_dismissible(self):
+        from unittest.mock import patch
+
+        from screen_mirroring_capture.ui.main_window import MainWindow
+        from screen_mirroring_capture.ui.theme import ACCENT, ERROR, WARNING
+        from screen_mirroring_capture.ui.widgets.buttons import IconButton
+
+        win = MainWindow()
+        try:
+            # Hosted inside StreamListPanel, no longer inside _hero_card
+            self.assertIs(win._rec_strip, win._stream_list.rec_strip)
+            self.assertTrue(win._stream_list.isAncestorOf(win._rec_strip))
+            self.assertFalse(win._hero_card.isAncestorOf(win._rec_strip))
+            self.assertTrue(win._rec_strip.isHidden())
+            self.assertIsInstance(win._btn_pause_rec, IconButton)
+            self.assertIsInstance(win._btn_stop_rec, IconButton)
+
+            # Starting recording switches to "recorded" tab, shows name on line 1, and shows pause/stop icons
+            win._stream_list.switch_to_tab("queue")
+            win._player_bar_ctrl._show_recording_strip(r"C:\Videos\live_rec.mp4", 60.0)
+            self.assertEqual(win._stream_list._tab, "recorded")
+            self.assertFalse(win._rec_strip.isHidden())
+            self.assertEqual(win._lbl_rec_name.text(), "live_rec.mp4")
+            self.assertFalse(win._btn_pause_rec.isHidden())
+            self.assertFalse(win._btn_stop_rec.isHidden())
+            self.assertTrue(win._btn_open_rec_dir.isHidden())
+            self.assertTrue(win._stream_list.btn_dismiss_rec.isHidden())
+
+            # Pause toggle updates glyph, progress color, and label prefix
+            win._lbl_rec_info.setText("录制中 · 01:00 · 2.00 MB / 4.00 MB · 1.00 MB/s · 50%")
+            with patch.object(win._recorder_service, "toggle_pause", side_effect=[True, False]):
+                win._player_bar_ctrl.toggle_pause_recording()
+                self.assertEqual(win._btn_pause_rec._glyph, "play")
+                self.assertIn(WARNING, win._rec_progress.styleSheet())
+                self.assertTrue(win._lbl_rec_info.text().startswith("已暂停"))
+                win._player_bar_ctrl.toggle_pause_recording()
+                self.assertEqual(win._btn_pause_rec._glyph, "pause")
+                self.assertIn(ACCENT, win._rec_progress.styleSheet())
+                self.assertTrue(win._lbl_rec_info.text().startswith("录制中"))
+
+            self.assertEqual(win._btn_pause_rec.width(), 26)
+            self.assertEqual(win._btn_pause_rec.height(), 26)
+            self.assertEqual(win._btn_pause_rec._icon_size, 16)
+            self.assertEqual(win._btn_stop_rec.width(), 26)
+            self.assertEqual(win._btn_stop_rec.height(), 26)
+            self.assertEqual(win._btn_stop_rec._icon_size, 16)
+            from screen_mirroring_capture.services.recorder_service import RecorderService
+            from screen_mirroring_capture.storage import DEFAULT_MAX_CONCURRENT_RECORDINGS
+            self.assertEqual(DEFAULT_MAX_CONCURRENT_RECORDINGS, 1)
+            self.assertEqual(RecorderService().max_concurrent, 1)
+
+            # SettingsFlyout hosts max_concurrent_recordings stepper (default 1)
+            from screen_mirroring_capture.ui.flyout import SettingsFlyout
+            fly = SettingsFlyout(
+                {"set_max_concurrent": win._set_max_concurrent_recordings},
+                {"max_concurrent_recordings": 1, "max_concurrent_limit": 6},
+                win,
+            )
+            self.assertEqual(fly.max_concurrent_row.value, 1)
+            orig_conc = win._recorder_service.max_concurrent
+            fly.max_concurrent_row.set_value(3)
+            self.assertEqual(win._config.get("max_concurrent_recordings"), 3)
+            self.assertEqual(win._recorder_service.max_concurrent, 3)
+            fly.close()
+            win._set_max_concurrent_recordings(orig_conc)
+
+            # ask_stop_recording defaults chk_delete to checked
+            from PySide6.QtWidgets import QCheckBox
+
+            from screen_mirroring_capture.ui.dialogs import FramelessDialog, ask_stop_recording
+            checked_seen: list[bool] = []
+
+            def _fake_exec(dlg_self: FramelessDialog) -> int:
+                chks = dlg_self.findChildren(QCheckBox)
+                checked_seen.extend(c.isChecked() for c in chks)
+                return FramelessDialog.Rejected
+
+            with patch.object(FramelessDialog, "exec", _fake_exec):
+                confirmed, delete_file = ask_stop_recording(win, "demo.mp4", pending_count=1)
+            self.assertEqual((confirmed, delete_file), (False, False))
+            self.assertEqual(checked_seen, [True])
+
+            # Stop confirmation dialog: cancel does nothing, confirm forwards delete_file
+            with (
+                patch(
+                    "screen_mirroring_capture.ui.controllers.player_bar_controller.ask_stop_recording",
+                    return_value=(False, False),
+                ) as mock_ask,
+                patch.object(win._recorder_service, "stop_async", return_value=True) as mock_stop,
+            ):
+                win._player_bar_ctrl.stop_recording()
+                mock_ask.assert_called_once()
+                mock_stop.assert_not_called()
+
+            with (
+                patch(
+                    "screen_mirroring_capture.ui.controllers.player_bar_controller.ask_stop_recording",
+                    return_value=(True, True),
+                ) as mock_ask,
+                patch.object(win._recorder_service, "stop_async", return_value=True) as mock_stop,
+            ):
+                win._player_bar_ctrl.stop_recording()
+                mock_ask.assert_called_once()
+                mock_stop.assert_called_once_with(clear_queue=False, delete_file=True)
+
+            # Switching to other tabs hides banner; switching back restores it
+            win._stream_list.switch_to_tab("history")
+            self.assertTrue(win._rec_strip.isHidden())
+            win._stream_list.switch_to_tab("recorded")
+            self.assertFalse(win._rec_strip.isHidden())
+
+            # Hide per-row record action only in "recorded" tab while recording is active;
+            # "queue" and "history" keep their record button so users can enqueue streams.
+            from PySide6.QtCore import QRect
+            sl_actions_active = win._stream_list._list_view._delegate.action_rects(
+                QRect(0, 0, 420, 56), True, "recorded", hide_record=True
+            )
+            self.assertNotIn("record", [spec.key for spec, _r in sl_actions_active])
+            sl_actions_queue_active = win._stream_list._list_view._delegate.action_rects(
+                QRect(0, 0, 420, 56), False, "queue", hide_record=True
+            )
+            self.assertIn("record", [spec.key for spec, _r in sl_actions_queue_active])
+            sl_actions_hist_active = win._stream_list._list_view._delegate.action_rects(
+                QRect(0, 0, 420, 56), True, "history", hide_record=True
+            )
+            self.assertIn("record", [spec.key for spec, _r in sl_actions_hist_active])
+            sl_actions_idle = win._stream_list._list_view._delegate.action_rects(
+                QRect(0, 0, 420, 56), True, "recorded", hide_record=False
+            )
+            self.assertNotIn("record", [spec.key for spec, _r in sl_actions_idle])
+
+            # Duplicate recorded URLs without uid highlight at most one row
+            dup_url = _test_stream("dup.m3u8")
+            win._stream_list.set_data(
+                queue_items=[],
+                history_items=[
+                    {"id": 1, "url": dup_url, "recorded": True, "output": r"C:\v\a.mp4"},
+                    {"id": 2, "url": dup_url, "recorded": True, "output": r"C:\v\b.mp4"},
+                    {"id": 3, "url": dup_url, "recorded": True, "output": r"C:\v\c.mp4"},
+                ],
+                selected_url=dup_url,
+                selected_uid="",
+                player_names=[],
+                ipc_mode="append-play",
+            )
+            selected_count = sum(
+                1 for r in range(win._stream_list._model.rowCount()) if win._stream_list._model.is_row_selected(r)
+            )
+            self.assertEqual(selected_count, 1)
+
+            # Finished (ok=True) auto-hides the banner so the completed recording
+            # appears cleanly as a standard card inside the recorded list.
+            win._player_bar_ctrl.on_record_finished(True, "录制完成 · live_rec.mp4 (2.0 MB)", r"C:\Videos\live_rec.mp4")
+            self.assertTrue(win._btn_pause_rec.isHidden())
+            self.assertTrue(win._btn_stop_rec.isHidden())
+            self.assertTrue(win._stream_list.btn_dismiss_rec.isHidden())
+            self.assertTrue(win._rec_strip.isHidden())
+
+            # Error state keeps the banner visible with ERROR red & dismiss button
+            win._player_bar_ctrl.on_record_finished(False, "录制失败", "")
+            self.assertFalse(win._rec_strip.isHidden())
+            self.assertIn(ERROR, win._rec_progress.styleSheet())
+            self.assertFalse(win._stream_list.btn_dismiss_rec.isHidden())
+
+            # Dismiss hides the error banner cleanly
+            win._stream_list.btn_dismiss_rec.click()
+            self.assertTrue(win._rec_strip.isHidden())
         finally:
             win.close()
             win.deleteLater()

@@ -149,6 +149,7 @@ class TestAirPlayAndCastHardening(unittest.TestCase):
     def test_airplay_start_survives_non_unique_name_exception(self) -> None:
         import http.client
         from unittest import mock
+
         from zeroconf._exceptions import NonUniqueNameException
 
         import screen_mirroring_capture.airplay as airplay_mod

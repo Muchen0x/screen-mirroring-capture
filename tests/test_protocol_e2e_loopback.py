@@ -386,49 +386,61 @@ class TestNetworkMonitorAndHotRestart(unittest.TestCase):
             mon.stop()
 
     def test_capture_controller_hot_restart_and_reentrancy_guard(self) -> None:
+        import tempfile
+        from pathlib import Path
+
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         from PySide6.QtCore import QCoreApplication
         from PySide6.QtWidgets import QApplication
+
+        from screen_mirroring_capture import storage as storage_mod
         from screen_mirroring_capture.ui.main_window import MainWindow
 
         _app = QApplication.instance() or QApplication([])
-        win = MainWindow()
-        try:
-            ctrl = win._capture_ctrl
-            # Not running -> hot_restart returns False
-            self.assertFalse(ctrl.hot_restart_capture("idle"))
-
-            # Simulate running capture
-            win._running = True
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
             with (
-                mock.patch.object(ctrl, "stop_capture") as mock_stop,
-                mock.patch.object(win, "_start_capture") as mock_start,
-                mock.patch.object(win, "_refresh_adapters_data") as mock_refresh,
+                mock.patch.object(storage_mod, "CONFIG_FILE", tmp_path / "config.json"),
+                mock.patch.object(storage_mod, "HISTORY_FILE", tmp_path / "history.json"),
+                mock.patch.object(storage_mod, "LOG_DIR", tmp_path / "logs"),
             ):
-                # First network health event triggers hot restart
-                ctrl.on_network_health_event(
-                    NetworkChangeEvent(
-                        kind="network_changed",
-                        old_ip="192.168.1.10",
-                        new_ip="192.168.2.20",
-                        detail="检测到局域网切换：192.168.1.10 → 192.168.2.20",
-                    )
-                )
-                mock_stop.assert_called_once()
-                # Re-entrant call while restart is in flight must be ignored
-                self.assertFalse(ctrl.hot_restart_capture("duplicate"))
-                mock_stop.assert_called_once()
+                win = MainWindow()
+                try:
+                    ctrl = win._capture_ctrl
+                    # Not running -> hot_restart returns False
+                    self.assertFalse(ctrl.hot_restart_capture("idle"))
 
-                # Worker finishes stopping -> schedules _finish_hot_restart
-                ctrl.on_capture_stopped()
-                mock_refresh.assert_called()
-                ctrl._finish_hot_restart()
-                mock_start.assert_called_once()
-                self.assertFalse(ctrl._hot_restarting)
-        finally:
-            win.close()
-            win.deleteLater()
-            QCoreApplication.processEvents()
+                    # Simulate running capture
+                    win._running = True
+                    with (
+                        mock.patch.object(ctrl, "stop_capture") as mock_stop,
+                        mock.patch.object(win, "_start_capture") as mock_start,
+                        mock.patch.object(win, "_refresh_adapters_data") as mock_refresh,
+                    ):
+                        # First network health event triggers hot restart
+                        ctrl.on_network_health_event(
+                            NetworkChangeEvent(
+                                kind="network_changed",
+                                old_ip="192.168.1.10",
+                                new_ip="192.168.2.20",
+                                detail="检测到局域网切换：192.168.1.10 → 192.168.2.20",
+                            )
+                        )
+                        mock_stop.assert_called_once()
+                        # Re-entrant call while restart is in flight must be ignored
+                        self.assertFalse(ctrl.hot_restart_capture("duplicate"))
+                        mock_stop.assert_called_once()
+
+                        # Worker finishes stopping -> schedules _finish_hot_restart
+                        ctrl.on_capture_stopped()
+                        mock_refresh.assert_called()
+                        ctrl._finish_hot_restart()
+                        mock_start.assert_called_once()
+                        self.assertFalse(ctrl._hot_restarting)
+                finally:
+                    win.close()
+                    win.deleteLater()
+                    QCoreApplication.processEvents()
 
 
 if __name__ == "__main__":

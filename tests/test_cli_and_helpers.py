@@ -34,15 +34,16 @@ class TestCLIDuration(unittest.TestCase):
 
 class TestGUIHelpers(unittest.TestCase):
     def test_build_record_cmd_detects_m3u8_with_query_params(self):
-        hls_url = "live/channel/stream.m3u8?txSecret=abc123&txTime=67890"
+        hls_url = "https://cdn.example.test/live/channel/stream.m3u8?txSecret=abc123&txTime=67890"
         cmd = _build_record_cmd("ffmpeg", hls_url, "out.mp4", duration=120.0)
         self.assertIn("-reconnect", cmd)
         self.assertIn("-allowed_extensions", cmd)
+        self.assertIn("-protocol_whitelist", cmd)
         self.assertIn("-t", cmd)
         self.assertIn("120.0", cmd)
 
     def test_build_record_cmd_plain_mp4_skips_hls_flags(self):
-        cmd = _build_record_cmd("ffmpeg", "media/video.mp4?token=1", "out.mp4")
+        cmd = _build_record_cmd("ffmpeg", "https://cdn.example.test/media/video.mp4?token=1", "out.mp4")
         self.assertNotIn("-reconnect", cmd)
         self.assertNotIn("-t", cmd)
 
@@ -53,6 +54,7 @@ class TestGUIHelpers(unittest.TestCase):
 
     def test_cli_record_rejects_unsafe_url_before_spawning(self):
         from unittest import mock
+
         import screen_mirroring_capture.__main__ as main_mod
 
         with mock.patch.object(main_mod.subprocess, "Popen") as popen_mock:
@@ -127,6 +129,7 @@ class TestCastReceiverImprovements(unittest.TestCase):
 
     def test_cert_generation_reuses_process_cache(self):
         from unittest import mock
+
         import screen_mirroring_capture.cast as cast_mod
 
         orig_cache = cast_mod._CERT_CACHE
@@ -186,7 +189,7 @@ class TestCastReceiverImprovements(unittest.TestCase):
                     {
                         "type": "LOAD",
                         "requestId": i + 1,
-                        "media": {"contentId": f"live/stream_{i}.m3u8"},
+                        "media": {"contentId": f"https://cdn.example.test/live/stream_{i}.m3u8"},
                     },
                     "sender-0",
                     "transport-1",
@@ -211,7 +214,7 @@ class TestCastReceiverImprovements(unittest.TestCase):
             {
                 "type": "LOAD",
                 "requestId": 999,
-                "media": {"contentId": "live/after_stop.m3u8"},
+                "media": {"contentId": "https://cdn.example.test/live/after_stop.m3u8"},
             },
             "sender-0",
             "transport-1",
@@ -243,7 +246,7 @@ class TestCastReceiverImprovements(unittest.TestCase):
                     {
                         "type": "LOAD",
                         "requestId": req_id,
-                        "media": {"contentId": f"live/s_{req_id}.m3u8"},
+                        "media": {"contentId": f"https://cdn.example.test/live/s_{req_id}.m3u8"},
                     },
                     "sender-0",
                     "transport-1",

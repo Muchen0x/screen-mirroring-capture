@@ -47,7 +47,6 @@ class TestPlayerService(unittest.TestCase):
     def test_resolve_launch_policies(self) -> None:
         svc = PlayerService(find_executable_fn=lambda p: p)
         cfg = {
-            "force_direct": False,
             "players": {
                 "MPV": {"path": r"C:\tools\mpv.exe", "protocol": "auto", "manual_protocol": "playlist"},
                 "VLC": {"path": r"C:\tools\vlc.exe", "protocol": "ipc", "manual_protocol": "direct"},
@@ -85,12 +84,12 @@ class TestPlayerService(unittest.TestCase):
             p_ff,
             LaunchPlan(r"C:\tools\ffplay.exe", "ffplay", "auto", use_playlist=False, use_ipc=False),
         )
-        # global force_direct overrides everything
+        # legacy force_direct in old config is ignored and does not break mpv IPC
         cfg["force_direct"] = True
-        p_forced = svc.resolve_launch(cfg, "MPV", manual=False)
+        p_legacy = svc.resolve_launch(cfg, "MPV", manual=False)
         self.assertEqual(
-            p_forced,
-            LaunchPlan(r"C:\tools\mpv.exe", "mpv", "direct", use_playlist=False, use_ipc=False),
+            p_legacy,
+            LaunchPlan(r"C:\tools\mpv.exe", "mpv", "auto", use_playlist=True, use_ipc=True),
         )
 
     def test_launch_injects_no_window_prunes_exited_and_cleans_playlist(self) -> None:
@@ -129,13 +128,15 @@ class TestPlayerService(unittest.TestCase):
         self.assertIsNotNone(svc.playlist_path)
         assert svc.playlist_path is not None
         self.assertTrue(svc.playlist_path.is_file())
-        self.assertEqual(cmd[1], str(svc.playlist_path))
+        self.assertEqual(cmd[1], "--")
+        self.assertEqual(cmd[2], str(svc.playlist_path))
         self.assertIn(url, svc.playlist_path.read_text(encoding="utf-8"))
 
-        # Single URL play also injects _NO_WINDOW
+        # Single URL play also injects _NO_WINDOW and '--' for VLC
         ok_single, err = svc.play_single(cfg, "VLC", _stream("single.mp4"))
         self.assertTrue(ok_single)
         self.assertEqual(err, "")
+        self.assertEqual(spawned[1][0][1], "--")
         if _NO_WINDOW:
             self.assertEqual(spawned[1][1].get("creationflags"), _NO_WINDOW)
 
@@ -186,6 +187,64 @@ class TestPlayerService(unittest.TestCase):
         finally:
             svc.stop_all()
             svc.cleanup_playlist()
+
+    def test_mpv_ipc_append_switch_keeps_playlist_and_jumps_to_last(self) -> None:
+        import json
+
+        from screen_mirroring_capture.storage import IPC_MODE_SWITCH, _get_ipc_mode
+
+        self.assertEqual(_get_ipc_mode({"mpv_ipc_mode": IPC_MODE_SWITCH}), IPC_MODE_SWITCH)
+
+        written: list[bytes] = []
+
+        class _FakePipe:
+            def __init__(self) -> None:
+                self._lines = iter(
+                    [
+                        b'{"event":"property-change","name":"playlist-count"}\n',
+                        b'{"data":3,"request_id":2,"error":"success"}\n',
+                    ]
+                )
+
+            def write(self, data: bytes) -> int:
+                written.append(data)
+                return len(data)
+
+            def flush(self) -> None:
+                pass
+
+            def readline(self) -> bytes:
+                return next(self._lines, b"")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        svc = PlayerService(
+            popen_fn=lambda *_a, **_kw: _FakePlayerProc(exit_code=None),
+            find_executable_fn=lambda p: p,
+            log_stderr_fn=lambda _p, _t: None,
+        )
+        svc.ipc_pipe = "smc-mpv-test"
+        url = _stream("switch.m3u8")
+        with (
+            mock.patch("screen_mirroring_capture.services.player_service.sys.platform", "win32"),
+            mock.patch("builtins.open", return_value=_FakePipe()),
+        ):
+            self.assertTrue(svc.mpv_ipc_append(url, IPC_MODE_SWITCH))
+
+        cmds = [json.loads(line)["command"] for chunk in written for line in chunk.decode("utf-8").splitlines() if line]
+        self.assertEqual(
+            cmds,
+            [
+                ["loadfile", url, "append"],
+                ["get_property", "playlist-count"],
+                ["set_property", "playlist-pos", 2],
+                ["set_property", "pause", False],
+            ],
+        )
 
     def test_mpv_ipc_append_timeout_and_error_fallback_respawns_player(self) -> None:
         import time
@@ -377,7 +436,18 @@ class TestRecorderService(unittest.TestCase):
             self.assertFalse(svc.is_recording)
             self.assertIsNone(svc.proc)
             self.assertEqual(marked, [(url, str(out_file))])
-            self.assertTrue(any(p == 50 and "1.00 MB" in t and "1.20x" in t for t, p in progress_events))
+            self.assertTrue(
+                any(
+                    p == 50
+                    and "录制中 · " in t
+                    and " | " not in t
+                    and "00:15" not in t
+                    and "00:30" in t
+                    and "1.00 MB / 2.00 MB" in t
+                    and "1.20x" not in t
+                    for t, p in progress_events
+                )
+            )
             self.assertEqual(len(finished_payload), 1)
             ok, msg, out = finished_payload[0]
             self.assertTrue(ok)

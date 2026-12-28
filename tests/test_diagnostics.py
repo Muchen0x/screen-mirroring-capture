@@ -5,13 +5,13 @@ from __future__ import annotations
 import io
 import json
 import os
-from pathlib import Path
 import socket
 import sys
 import tempfile
 import unittest
-from unittest import mock
 import zipfile
+from pathlib import Path
+from unittest import mock
 
 from screen_mirroring_capture import diagnostics
 
@@ -52,6 +52,48 @@ class TestNetworkDiagnostics(unittest.TestCase):
 
         items_after = {it.id: it for it in diagnostics.check_protocol_ports(cfg, bind_ip="127.0.0.1")}
         self.assertEqual(items_after["port_dlna"].status, "ok")
+
+    def test_active_self_listening_ports_and_ssdp_report_ok(self) -> None:
+        blocker_dlna = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        blocker_dlna.bind(("127.0.0.1", 0))
+        blocker_dlna.listen(1)
+        dlna_port = blocker_dlna.getsockname()[1]
+
+        blocker_airplay = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        blocker_airplay.bind(("127.0.0.1", 0))
+        blocker_airplay.listen(1)
+        airplay_port = blocker_airplay.getsockname()[1]
+
+        cfg = {
+            "bind_ip": "127.0.0.1",
+            "protocols": {
+                "dlna": {"enabled": True, "port": dlna_port},
+                "airplay": {"enabled": True, "port": airplay_port},
+                "cast": {"enabled": False, "port": 8009},
+            },
+        }
+        try:
+            items = {
+                it.id: it
+                for it in diagnostics.check_protocol_ports(
+                    cfg,
+                    bind_ip="127.0.0.1",
+                    active_ports={"dlna": dlna_port},
+                )
+            }
+            self.assertEqual(items["port_dlna"].status, "ok")
+            self.assertIn("本程序正在监听中", items["port_dlna"].detail)
+            # Occupied port NOT owned by this app must still report error
+            self.assertEqual(items["port_airplay"].status, "error")
+        finally:
+            blocker_dlna.close()
+            blocker_airplay.close()
+
+        fake_sock = mock.MagicMock()
+        with mock.patch.object(diagnostics.socket, "socket", return_value=fake_sock):
+            ssdp_item = diagnostics.check_ssdp_udp_1900(ssdp_active=True)
+        self.assertEqual(ssdp_item.status, "ok")
+        self.assertIn("本程序 DLNA 正在监听", ssdp_item.detail)
 
     def test_udp_1900_conflict_reports_error_with_ssdp_suggestion(self) -> None:
         fake_sock = mock.MagicMock()
@@ -355,6 +397,7 @@ class TestDiagnosticsCliAndGuiWiring(unittest.TestCase):
     def test_gui_flyout_and_diagnostics_dialog(self) -> None:
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         from PySide6.QtWidgets import QApplication, QLabel
+
         from screen_mirroring_capture.ui.dialogs import DiagnosticsDialog
         from screen_mirroring_capture.ui.flyout import SettingsFlyout
 

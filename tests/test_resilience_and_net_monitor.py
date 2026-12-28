@@ -119,6 +119,26 @@ class TestStorageAtomicLogTrim(unittest.TestCase):
                 self.assertTrue(recs2[1]["recorded"])
                 self.assertEqual(recs2[1]["output"], r"C:\rec\two.mp4")
 
+    def test_mark_history_record_appends_new_entry_when_rerecording(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            hist_file = Path(tmp) / "history.json"
+            with mock.patch.object(storage, "HISTORY_FILE", hist_file):
+                u1 = _stream("repeat.m3u8")
+                storage._add_history_record(u1, {"duration": "02:04", "resolution": "720x1280"}, remark="1111")
+                storage._mark_history_record(u1, r"C:\rec\first.mp4")
+                storage._mark_history_record(u1, r"C:\rec\second.mp4")
+
+                recs = storage._load_history()
+                self.assertEqual(len(recs), 2)
+                self.assertTrue(recs[0]["recorded"])
+                self.assertTrue(recs[1]["recorded"])
+                self.assertEqual(recs[0]["output"], r"C:\rec\first.mp4")
+                self.assertEqual(recs[1]["output"], r"C:\rec\second.mp4")
+                self.assertEqual(recs[1]["remark"], "1111")
+                self.assertEqual(recs[1]["resolution"], "720x1280")
+                self.assertEqual(recs[1]["duration"], "02:04")
+                self.assertEqual([r["id"] for r in recs], [1, 2])
+
 
 class TestSSDPFastStop(unittest.TestCase):
     """Tests that SSDPAdvertiser.stop() closes the blocked socket for immediate exit."""
@@ -453,6 +473,7 @@ class TestStage14To16Resilience(unittest.TestCase):
 
     def test_legacy_tkinter_stack_retired_and_gui_routes_to_pyside6(self) -> None:
         import ast
+
         import screen_mirroring_capture
         import screen_mirroring_capture.gui as gui_mod
         from screen_mirroring_capture.ui import main_window as mw_mod
@@ -570,7 +591,7 @@ class TestVersionFileGenerator(unittest.TestCase):
 
         # 2) Repository's own version.txt must stay in sync with pyproject.toml (1.8.0)
         repo_ver, synced = mod.generate_version_file(check_only=True)
-        self.assertEqual(repo_ver, "1.8.0")
+        self.assertEqual(repo_ver, "2.0.0")
         self.assertTrue(synced)
 
 

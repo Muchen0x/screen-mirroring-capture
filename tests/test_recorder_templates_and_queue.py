@@ -14,8 +14,8 @@ from unittest import mock
 from screen_mirroring_capture.services.recorder_service import (
     DEFAULT_RECORD_TEMPLATE,
     RECORD_TEMPLATE_PRESETS,
-    RecordTask,
     RecorderService,
+    RecordTask,
     render_record_filename,
 )
 
@@ -307,12 +307,14 @@ class TestRecordDialogTemplateUI(unittest.TestCase):
                     parent.close()
 
     def test_main_window_keeps_record_button_enabled_while_recording_and_clears_queue_on_stop(self) -> None:
+        from screen_mirroring_capture import storage as storage_mod
         from screen_mirroring_capture.ui import main_window as mw_mod
         from screen_mirroring_capture.ui.controllers import player_bar_controller as pbc_mod
         from screen_mirroring_capture.ui.dialogs import RecordDialog
 
         with tempfile.TemporaryDirectory() as tmp:
             with (
+                mock.patch.object(storage_mod, "LOG_DIR", Path(tmp) / "logs"),
                 mock.patch.object(mw_mod, "_load_config", return_value={}),
                 mock.patch.object(mw_mod, "_load_history", return_value=[]),
                 mock.patch.object(mw_mod, "_save_config"),
@@ -327,7 +329,6 @@ class TestRecordDialogTemplateUI(unittest.TestCase):
                     w._player_bar_ctrl._show_recording_strip(str(Path(tmp) / "cur.mp4"), None)
 
                     # Record button remains reachable while recording so user can enqueue.
-                    self.assertTrue(w._btn_record.isEnabled())
                     self.assertTrue(w._lbl_stream_info.record_button.isEnabled())
 
                     fake_dlg = mock.MagicMock()
@@ -344,17 +345,24 @@ class TestRecordDialogTemplateUI(unittest.TestCase):
                         w._player_bar_ctrl.on_record_click()
 
                     self.assertEqual(w._recorder_service.queue_size, 1)
-                    self.assertIn("待录 1 项", w._lbl_rec_info.text())
+                    # Active recording banner stays clean (no inline pending count)
+                    self.assertNotIn("待录", w._lbl_rec_info.text())
+                    # Pending queued item is displayed in its own dedicated box above the list
+                    self.assertFalse(w._stream_list.pending_strip.isHidden())
+                    self.assertEqual(w._stream_list._lbl_pending_header.text(), "待录制 (1)")
+                    self.assertEqual(w._stream_list._pending_items_lay.count(), 1)
+                    self.assertEqual(w._stream_list._model.rowCount(), 0)
 
-                    # Manual stop clears pending queue so tasks are never orphaned.
+                    # Manual stop preserves pending queue so queued tasks are unaffected.
                     gate = threading.Event()
                     fake_proc = _FakeProc(str(Path(tmp) / "cur.mp4"), gate=gate, rc=0)
                     w._recorder_service.proc = fake_proc
-                    w._player_bar_ctrl.stop_recording()
+                    with mock.patch.object(pbc_mod, "ask_stop_recording", return_value=(True, False)):
+                        w._player_bar_ctrl.stop_recording()
                     gate.set()
 
-                    self.assertEqual(w._recorder_service.queue_size, 0)
-                    self.assertIn("清空待录队列", w._lbl_rec_info.text())
+                    self.assertEqual(w._recorder_service.queue_size, 1)
+                    self.assertIn("自动开始下一项", w._lbl_rec_info.text())
                 finally:
                     w._closing = True
                     w.close()
